@@ -277,11 +277,17 @@ class Coordinator:
             try:
                 raw=(self.ipc/'state.json').read_bytes()
                 state=json.loads(raw)
+                decision=state.get('decision') if isinstance(state,dict) else None
+                opening_choice=False
+                if isinstance(decision,dict) and decision.get('kind')=='mulligan' and decision.get('seat')==1 and decision.get('token'):
+                    live_choice=read(self.ipc/'decision.json')
+                    opening_choice=(isinstance(live_choice,dict) and live_choice.get('session')==engine_session
+                                    and live_choice.get('token')==decision['token'] and live_choice.get('state')==state)
             except (OSError,ValueError):
                 self.publish('suspended','Forge state is temporarily unavailable.',resumeAttempt=request_id)
                 return
             if (not isinstance(state,dict) or state.get('session')!=engine_session or state.get('gameOver') or state.get('fidelityGap')
-                or state.get('decision') or state.get('canPass') is not True or state.get('prioritySeat')!=1
+                or not (opening_choice or decision is None and state.get('canPass') is True and state.get('prioritySeat')==1)
                 or any((self.ipc/'requests').glob('*.json'))):
                 self.publish('suspended','Forge is still waiting for a stable position.',resumeAttempt=request_id)
                 return
