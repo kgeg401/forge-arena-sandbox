@@ -271,7 +271,7 @@ class Coordinator:
             except (OSError,ValueError):
                 self.publish('suspended','Forge state is temporarily unavailable.',resumeAttempt=request_id)
                 return
-            if (state.get('session')!=engine_session or state.get('gameOver') or state.get('fidelityGap')
+            if (not isinstance(state,dict) or state.get('session')!=engine_session or state.get('gameOver') or state.get('fidelityGap')
                 or state.get('decision') or state.get('canPass') is not True or state.get('prioritySeat')!=1
                 or any((self.ipc/'requests').glob('*.json'))):
                 self.publish('suspended','Forge is still waiting for a stable position.',resumeAttempt=request_id)
@@ -311,7 +311,7 @@ class Coordinator:
             except (OSError,ValueError,KeyError,TypeError,RuntimeError) as error:
                 request_path.unlink(missing_ok=True)
                 # Do not destroy a healthy match because of an invalid request.
-                if self.process and self.phase in ('playing','ready'):atomic(self.lab/'client-service-rejection.json',dict(utc=datetime.now(timezone.utc).isoformat(),reason=str(error)))
+                if self.process and self.phase in ('playing','ready','suspended'):atomic(self.lab/'client-service-rejection.json',dict(utc=datetime.now(timezone.utc).isoformat(),reason=str(error)))
                 elif self.process and self.process.poll() is None:
                     self.error=str(error);self.stop('error')
                 else:self.publish('error',str(error))
