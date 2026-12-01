@@ -294,13 +294,16 @@ internal sealed class NativeClientShell
     private void CancelQueue(){if(_matchRequest==null || _cancelRequested)return;Send("cancel",new JObject{["matchRequestId"]=_matchRequest});_cancelRequested=true;_queueMessage="Cancelling the local match…";if(_progress!=null)_progress.text=_queueMessage;}
     private static bool ExitLocalMatch(MatchSceneManager __instance){if(_active==null || !_active._matchActive)return true;_active.RequestReturn();return false;}
     public void RequestReturn()=>RequestReturn(false);
-    private void RequestReturn(bool suspend){if(!_matchActive || _returning)return;_returning=true;_screen="returning-home";_runner.StartCoroutine(ReturnHome(suspend));}
-    private IEnumerator ReturnHome(bool suspend)
+    private void RequestReturn(bool suspend,string? retryAttempt=null){if(!_matchActive || _returning)return;_returning=true;_screen="returning-home";_runner.StartCoroutine(ReturnHome(suspend,retryAttempt));}
+    private IEnumerator ReturnHome(bool suspend,string? retryAttempt)
     {
         yield return _endMatch();
         _matchActive=false;_returning=false;_awaitingReturn=true;_returnDeadline=Time.realtimeSinceStartup+25;Surface.SetVisible(true);_nav!.gameObject.SetActive(true);
         _awaitingSuspend=suspend;
-        Send(suspend?"suspend-live":"match-ended",new JObject{["matchRequestId"]=_matchRequest});_screen="queue";ShowQueue("Returning Home…");
+        var request=new JObject{["matchRequestId"]=_matchRequest};
+        if(retryAttempt!=null)request["resumeAttempt"]=retryAttempt;
+        Send(retryAttempt!=null?"retry-live":suspend?"suspend-live":"match-ended",request);
+        _screen="queue";ShowQueue("Returning Home…");
     }
     private void PollService()
     {
@@ -323,7 +326,13 @@ internal sealed class NativeClientShell
         {
             if(_awaitingSuspend && phase=="suspended")
             {
-                _awaitingReturn=false;_awaitingSuspend=false;_error=null;HideQueue();SetSuspended(true);Home();return;
+                _awaitingReturn=false;_awaitingSuspend=false;_error=null;HideQueue();SetSuspended(true);Home();
+                if(_resumeAttempt!=null)
+                {
+                    _resumeAttempt=null;
+                    _dialogs!.Confirm("Board could not reopen",(string?)service["message"]??"You can try Resume Match again.","End Match",()=>DeferMenu(CancelQueue));
+                }
+                return;
             }
             // A failed engine may still report its old error in the frame that
             // Return Home sends match-ended. Wait for that operation's outcome.
@@ -359,14 +368,25 @@ internal sealed class NativeClientShell
         }
         if(phase=="ready" && !_cancelRequested)
         {
-            _resumeAttempt=null;
-            var engine=JObject.Parse(File.ReadAllText(Path.Combine(_root,"forge-ipc","state.json")));
-            if((string?)engine["session"]!=(string?)service["engineSession"])throw new InvalidDataException("The local match session changed before the board opened.");
-            if(service["liveResumeSha256"]!=null && !RecoveryStartGuard.Allows(_root,Path.Combine(_root,"forge-ipc"),(string)engine["session"]!,engine))
-                throw new InvalidDataException("The suspended match position could not be verified before reopening the board.");
-            _rulesSession=(string?)engine["session"];
-            HideQueue();Surface.SetVisible(false);_matchActive=true;_screen="match";
-            try{_startMatch();if((bool?)service["recovered"]==true || service["liveResumeSha256"]!=null){_pendingBridgeFailure=null;_dialogs?.DismissMatchFailure();}Send("match-started",new JObject{["matchRequestId"]=_matchRequest});}
+            bool reopening=service["liveResumeSha256"]!=null;
+            if(reopening && (_resumeAttempt==null || _resumeAttempt!=(string?)service["resumeAttempt"]))return;
+            try
+            {
+                var engine=JObject.Parse(File.ReadAllText(Path.Combine(_root,"forge-ipc","state.json")));
+                if((string?)engine["session"]!=(string?)service["engineSession"])throw new InvalidDataException("The local match session changed before the board opened.");
+                if(reopening && !RecoveryStartGuard.Allows(_root,Path.Combine(_root,"forge-ipc"),(string)engine["session"]!,engine))
+                    throw new InvalidDataException("The suspended match position could not be verified before reopening the board.");
+                _rulesSession=(string?)engine["session"];
+                HideQueue();Surface.SetVisible(false);_matchActive=true;_screen="match";
+                _startMatch();
+                if((bool?)service["recovered"]==true || reopening){_pendingBridgeFailure=null;_dialogs?.DismissMatchFailure();}
+                Send("match-started",new JObject{["matchRequestId"]=_matchRequest});
+                _resumeAttempt=null;
+            }
+            catch(Exception error) when(reopening)
+            {
+                _log(error.ToString());_matchActive=true;RequestReturn(true,_resumeAttempt);return;
+            }
             catch{_matchActive=false;Surface.SetVisible(true);throw;}
             if(_queuedDeckId is Guid played){try{_decks!.RecordPlayed(played);}catch(Exception error){_log("Could not record last-played time; match continues: "+error.Message);}_queuedDeckId=null;}
         }

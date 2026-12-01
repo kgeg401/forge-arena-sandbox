@@ -243,6 +243,7 @@ class Coordinator:
         except (OSError,ValueError,TypeError):pass
         return 'The private match connection stopped. Return Home and start another match.' if self.internet else 'The local rules engine exited. Return Home and start another match.'
     def handle(self,request):
+        if not isinstance(request,dict):raise RequestRejected('Local request must be an object')
         if request.get('schema')!=1 or request.get('session')!=self.session:raise RequestRejected('Stale client session request rejected')
         try:request_id=str(uuid.UUID(request.get('id','')))
         except (ValueError,TypeError,AttributeError):raise RequestRejected('Invalid local request identity')
@@ -259,6 +260,14 @@ class Coordinator:
         elif action=='match-started':
             if request.get('matchRequestId')!=self.request_id or self.phase!='ready':raise RequestRejected('Stale match acknowledgment rejected')
             self.publish('playing','Private Commander match in progress' if self.internet else 'Local Forge bot match in progress')
+        elif action=='retry-live':
+            if (request.get('matchRequestId')!=self.request_id or self.phase!='ready' or self.internet
+                or not self.process or self.process.poll() is not None
+                or not self.last_snapshot.get('liveResumeSha256')
+                or request.get('resumeAttempt')!=self.last_snapshot.get('resumeAttempt')):
+                raise RequestRejected('No matching board reopen to retry')
+            self.suspended_state=self.last_snapshot['liveResumeSha256']
+            self.publish('suspended','The board could not reopen. Forge is still running.')
         elif action in ('suspend-live','resume-live'):
             expected='playing' if action=='suspend-live' else 'suspended'
             if request.get('matchRequestId')!=self.request_id or self.phase!=expected or self.internet or not self.process or self.process.poll() is not None:
@@ -284,7 +293,7 @@ class Coordinator:
                 self.publish('suspended','The suspended position changed and could not be verified.',resumeAttempt=request_id)
             else:
                 self.publish('ready','Reopening the Arena board',engineSession=engine_session,
-                             scenario=state['scenario'],liveResumeSha256=digest)
+                             scenario=state['scenario'],liveResumeSha256=digest,resumeAttempt=request_id)
         elif action=='resume':
             if self.process and self.process.poll() is None:raise RequestRejected('A rules owner is already active')
             receipt=read(self.lab/'match-recovery.json');state=read(self.ipc/'state.json')
