@@ -94,6 +94,16 @@ with tempfile.TemporaryDirectory(prefix='forge-coordinator-') as temp:
         check('Malformed local input cannot stop a suspended match',c.phase=='suspended' and c.process is owner and not (c.ipc/'stop.request').exists())
         submit([])
         check('A non-object request cannot escape the coordinator while suspended',c.phase=='suspended' and c.process is owner and not (c.ipc/'stop.request').exists())
+        resume_read_failure=request('resume-live',matchRequestId=first['id'])
+        original_read=Path.read_bytes
+        def blocked_snapshot(path):
+            if path==c.ipc/'state.json':raise PermissionError('snapshot is temporarily locked')
+            return original_read(path)
+        with patch.object(Path,'read_bytes',blocked_snapshot):
+            submit(resume_read_failure)
+        check('A transient state read error leaves the position available to retry',
+              c.phase=='suspended' and c.process is owner and c.last_snapshot['resumeAttempt']==resume_read_failure['id']
+              and not (c.ipc/'stop.request').exists())
         atomic(c.ipc/'state.json',[])
         submit(request('resume-live',matchRequestId=first['id']))
         check('Invalid snapshot shape keeps the suspended engine alive',c.phase=='suspended' and c.process is owner and not (c.ipc/'stop.request').exists())
