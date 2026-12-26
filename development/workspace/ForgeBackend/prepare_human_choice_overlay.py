@@ -3,7 +3,7 @@ Inputs and output contain locally derived game metadata; do not commit them.
 """
 import argparse,json,hashlib,copy
 from pathlib import Path
-from experimental_cards import apply_human_choices
+from experimental_cards import apply_human_choices, effective_choice_fields
 p=argparse.ArgumentParser(description=__doc__)
 for k in ('base','rebuilt','experimental','output'):p.add_argument('--'+k,type=Path,required=True)
 p.add_argument('--incremental',action='store_true',help='Preserve existing bindings when base already contains the previous overlay')
@@ -28,7 +28,7 @@ if a.incremental:
         if old.get(key)!=base.get(key):raise ValueError('Incremental base differs from existing overlay: '+key)
     for name,value in old['cardOverrides'].items():
         card=base['cards'].get(name,{})
-        if card.get('grpId')!=value['grpId'] or card.get('forgeScriptSha256')!=value['forgeScriptSha256'] or any(card.get(k)!=v for k,v in value['fields'].items()):raise ValueError('Incremental base is missing an existing binding: '+name)
+        if card.get('grpId')!=value['grpId'] or card.get('forgeScriptSha256')!=value['forgeScriptSha256'] or any(card.get(k)!=v for k,v in effective_choice_fields(card,value['fields']).items()):raise ValueError('Incremental base is missing an existing binding: '+name)
     for name,value in old['presentationObjects'].items():
         if base['cards'].get(name)!=value:raise ValueError('Incremental base is missing an existing presentation object: '+name)
         del check_base['cards'][name]

@@ -40,7 +40,7 @@ internal sealed class NativeClientShell
     private readonly Func<IEnumerator> _endMatch;
     private readonly Action _spectatePod;
     private readonly Func<JObject?> _matchNotice;
-    private readonly Func<bool> _canSuspend;
+    private readonly Func<(bool eligible,string? pendingLand)> _suspension;
     private bool _suspended;
     private readonly List<(TMP_Text text,string original,Localize[] localization)> _resumeLabels=new();
     private bool _awaitingSuspend;
@@ -59,8 +59,10 @@ internal sealed class NativeClientShell
     private float _returnDeadline;
     private bool _cancelRequested;
     private string? _reportedServiceError;
+    private int? _waitingForEngine;
     private string? _rulesSession;
     private bool _reportedPodElimination;
+    private (string session,uint state)? _reportedX;
     private readonly HashSet<string> _reportedUnavailableActions=new HashSet<string>();
     private DateTime _queuedAt;
     private Guid? _queuedDeckId;
@@ -84,7 +86,7 @@ internal sealed class NativeClientShell
         var pages=sections.Length>1?sections.Skip(1).Select(s=>sections[0]+"\n\n"+s).ToArray():new[]{message};
         _dialogs.ShowPages("Commander damage",pages);
     }
-    public NativeClientShell(string root,PAPA papa,Action<string> log,MonoBehaviour runner,Action startMatch,Func<IEnumerator> endMatch,Action spectatePod,Func<JObject?> matchNotice,Func<bool> canSuspend){_root=root;_papa=papa;_log=log;_runner=runner;_startMatch=startMatch;_endMatch=endMatch;_spectatePod=spectatePod;_matchNotice=matchNotice;_canSuspend=canSuspend;}
+    public NativeClientShell(string root,PAPA papa,Action<string> log,MonoBehaviour runner,Action startMatch,Func<IEnumerator> endMatch,Action spectatePod,Func<JObject?> matchNotice,Func<(bool eligible,string? pendingLand)> suspension){_root=root;_papa=papa;_log=log;_runner=runner;_startMatch=startMatch;_endMatch=endMatch;_spectatePod=spectatePod;_matchNotice=matchNotice;_suspension=suspension;}
     public void ReportBridgeFailure(string? session,string message,bool recoverable=false)
     {
         session??=_rulesSession; // Constructor failures precede bridge assignment.
@@ -101,7 +103,12 @@ internal sealed class NativeClientShell
         else
         {
             _pendingFailureReport=JsonConvert.SerializeObject(new{schema=1,session=_session,requestId=_matchRequest,code="NATIVE_DISPLAY_FAILED"});
-            _dialogs.Show("Local match display stopped",failure.message+"\n\nYour decks and collection are preserved.","Return Home",()=>{if(_matchActive)RequestReturn(_canSuspend());else CancelQueue();});
+            _dialogs.Show("Local match display stopped",failure.message+"\n\nYour decks and collection are preserved.","Return Home",()=>
+            {
+                if(!_matchActive){CancelQueue();return;}
+                var suspension=_suspension();
+                RequestReturn(suspension.eligible,pendingLand:suspension.pendingLand);
+            });
         }
     }
     private static bool Owned(Component obj)=>_active!=null && (_active._constructing || (_active.Surface!=null && obj.transform.IsChildOf(_active.Surface.Root)));
@@ -226,7 +233,7 @@ internal sealed class NativeClientShell
         _matchRequest=Guid.NewGuid().ToString();
         _queuedDeckId=id;
         _internetQueue=queue=="SandboxCommanderInternet";_networkMenuStep=0;_networkInvitation=null;
-        _cancelRequested=false;_reportedServiceError=null;_rulesSession=null;_reportedPodElimination=false;_reportedUnavailableActions.Clear();_queuedAt=DateTime.UtcNow;
+        _cancelRequested=false;_reportedServiceError=null;_waitingForEngine=null;_rulesSession=null;_reportedPodElimination=false;_reportedUnavailableActions.Clear();_queuedAt=DateTime.UtcNow;
         var request=new JObject{["schema"]=1,["session"]=_session,["id"]=_matchRequest,["action"]="start",["queue"]=queue,["deckId"]=id.ToString()};
         string path=Path.Combine(_root,"client-service.request.json");if(File.Exists(path)){_matchRequest=null;throw new InvalidOperationException("A local match request is still pending.");}
         File.WriteAllText(path+".pending",request.ToString());File.Move(path+".pending",path);
@@ -294,14 +301,15 @@ internal sealed class NativeClientShell
     private void CancelQueue(){if(_matchRequest==null || _cancelRequested)return;Send("cancel",new JObject{["matchRequestId"]=_matchRequest});_cancelRequested=true;_queueMessage="Cancelling the local match…";if(_progress!=null)_progress.text=_queueMessage;}
     private static bool ExitLocalMatch(MatchSceneManager __instance){if(_active==null || !_active._matchActive)return true;_active.RequestReturn();return false;}
     public void RequestReturn()=>RequestReturn(false);
-    private void RequestReturn(bool suspend,string? retryAttempt=null){if(!_matchActive || _returning)return;_returning=true;_screen="returning-home";_runner.StartCoroutine(ReturnHome(suspend,retryAttempt));}
-    private IEnumerator ReturnHome(bool suspend,string? retryAttempt)
+    private void RequestReturn(bool suspend,string? retryAttempt=null,string? pendingLand=null){if(!_matchActive || _returning)return;_returning=true;_screen="returning-home";_runner.StartCoroutine(ReturnHome(suspend,retryAttempt,pendingLand));}
+    private IEnumerator ReturnHome(bool suspend,string? retryAttempt,string? pendingLand)
     {
         yield return _endMatch();
         _matchActive=false;_returning=false;_awaitingReturn=true;_returnDeadline=Time.realtimeSinceStartup+25;Surface.SetVisible(true);_nav!.gameObject.SetActive(true);
         _awaitingSuspend=suspend;
         var request=new JObject{["matchRequestId"]=_matchRequest};
         if(retryAttempt!=null)request["resumeAttempt"]=retryAttempt;
+        if(pendingLand!=null)request["pendingLand"]=pendingLand;
         Send(retryAttempt!=null?"retry-live":suspend?"suspend-live":"match-ended",request);
         _screen="queue";ShowQueue("Returning Home…");
     }
@@ -313,6 +321,16 @@ internal sealed class NativeClientShell
         if((string?)service["session"]!=_session)return;
         if(!DateTimeOffset.TryParse((string?)service["utc"],out var heartbeat) || DateTimeOffset.UtcNow-heartbeat>TimeSpan.FromSeconds(15))
         {
+            // A paused coordinator can miss heartbeats while the same game is
+            // healthy. Never close another dialog, submit a move or replay one.
+            if(_matchActive && !_awaitingReturn && (string?)service["phase"]=="playing" &&
+               (string?)service["requestId"]==_matchRequest && _rulesSession!=null &&
+               (string?)service["engineSession"]==_rulesSession && (int?)service["enginePid"] is int engine && engine>0 &&
+               (_waitingForEngine==null || _waitingForEngine==engine))
+            {
+                if(_dialogs?.IsOpen==false){_waitingForEngine=engine;_dialogs.ShowServiceDelay();}
+                return;
+            }
             if(_reportedServiceError!="heartbeat")
             {
                 _reportedServiceError="heartbeat";_error="The local match service stopped responding. Close and reopen the client.";
@@ -322,6 +340,14 @@ internal sealed class NativeClientShell
         }
         if((string?)service["requestId"]!=_matchRequest)return;
         string? phase=(string?)service["phase"];
+        if(_waitingForEngine.HasValue)
+        {
+            if(phase=="playing" && (_rulesSession==null || (string?)service["engineSession"]!=_rulesSession ||
+               (int?)service["enginePid"]!=_waitingForEngine))return;
+            if(phase!="playing" && phase!="error" && !_awaitingReturn)return;
+            _dialogs?.DismissServiceDelay();
+            _waitingForEngine=null;
+        }
         if(_awaitingReturn)
         {
             if(_awaitingSuspend && phase=="suspended")
@@ -524,6 +550,14 @@ internal sealed class NativeClientShell
         if(state==null || (string?)state["session"]!=_rulesSession)return;
         if((string?)state["bridgeFailure"] is string failure && !string.IsNullOrEmpty(failure)){
             ReportBridgeFailure(_rulesSession,failure,(bool?)state["recoverableFailure"]==true);return;
+        }
+        if((int?)state["unpaidX"] is int unpaid && unpaid>0 && (uint?)state["paymentState"] is uint paymentState &&
+           (bool?)state["requestPending"]!=true && (bool?)state["decisionPending"]!=true && _reportedX!=(_rulesSession,paymentState))
+        {
+            _reportedX=(_rulesSession,paymentState);
+            _dialogs.Show("Couldn’t pay for X = "+unpaid,
+                "Choose a smaller value for X or tap your mana sources first.","Continue");
+            return;
         }
         if((bool?)state["pod"]==true && (bool?)state["localLost"]==true && (bool?)state["gameOver"]!=true)
         {

@@ -2,6 +2,9 @@
 
 Current package: **Beta 2 (`0.2.0-beta.2`)**. See [beta scope](../docs/BETA.md).
 
+For the newer development branch, see [Land choices, tapping and match recovery](LAND-CHOICES.md).
+The source receipt describes the released tag. Development builds use separate runtime inputs.
+
 `workspace/` mirrors the authored local development workspace. The snapshot
 manifest records the original commit and SHA-256 for every included source file.
 The player-facing packaged source remains under `../client/`; download the

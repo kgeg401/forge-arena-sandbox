@@ -6,11 +6,35 @@ decks are revalidated independently before Forge sees them.
 """
 import sys
 sys.dont_write_bytecode=True
-import argparse,ctypes,hashlib,json,os,subprocess,time,uuid
+import argparse,ctypes,hashlib,json,os,re,subprocess,time,uuid
 from ctypes import wintypes
 from datetime import datetime,timezone
 from pathlib import Path
 from contextlib import contextmanager
+
+
+def resumable_prompt(state,live,session):
+    """A local mulligan or direct land prompt still owned by the waiting Forge thread."""
+    decision=state.get('decision')
+    if not (isinstance(decision,dict) and decision.get('seat')==1 and decision.get('token')
+            and isinstance(live,dict) and live.get('session')==session==state.get('session')
+            and live.get('token')==decision['token'] and live.get('state')==state):
+        return False
+    if decision.get('kind')=='mulligan':return True
+    choice=decision.get('choice')
+    if (state.get('networkMatch') or decision.get('kind')!='choice' or not isinstance(choice,dict)
+            or choice.get('landEntryPayment') is not True or choice.get('type')!='confirm'
+            or choice.get('context')!='life-payment' or decision.get('assignments')
+            or not re.fullmatch(r'arena_[0-9a-f]{32}',str(live.get('parentRequestId','')))):
+        return False
+    cost=choice.get('lifeAmount')
+    life=state.get('life')
+    source=choice.get('sourceForgeId')
+    return (type(cost) is int and cost>0 and type(life) is int and life>=cost
+            and life==choice.get('lifeBefore') and life-cost==choice.get('lifeAfter')
+            and type(source) is int and choice.get('landName') and isinstance(state.get('hand'),list)
+            and sum(1 for c in state['hand'] if isinstance(c,dict) and c.get('owner')==1
+                    and c.get('forgeId')==source and c.get('name')==choice['landName'])==1)
 
 
 class RequestRejected(ValueError):
@@ -132,6 +156,7 @@ class Coordinator:
         self.last_snapshot=None;self.heartbeat_at=0.
         self.internet=False
         self.suspended_state=None
+        self.suspended_land=None
         self.ipc=self.lab/'forge-ipc';self.state_path=self.lab/'client-service-status.json'
         self.catalog={str(c['grpId']):c for c in read(self.lab/'deck-catalog.json')['cards']}
         self.reporter=None;self.last_failures=set()
@@ -272,26 +297,34 @@ class Coordinator:
             expected='playing' if action=='suspend-live' else 'suspended'
             if request.get('matchRequestId')!=self.request_id or self.phase!=expected or self.internet or not self.process or self.process.poll() is not None:
                 raise RequestRejected('No matching live solo match')
-            if action=='suspend-live':self.suspended_state=None
+            if action=='suspend-live':
+                pending=request.get('pendingLand')
+                if pending is not None and (not isinstance(pending,str) or not re.fullmatch(r'arena_[a-f0-9]{32}',pending)):
+                    raise RequestRejected('Invalid pending land request identifier')
+                self.suspended_state=None
+                self.suspended_land=pending
             engine_session=self.last_snapshot['engineSession']
             try:
                 raw=(self.ipc/'state.json').read_bytes()
                 state=json.loads(raw)
+                if self.suspended_land is not None:
+                    reply=read(self.ipc/'responses'/(self.suspended_land+'.json'))
+                    if (not isinstance(reply,dict) or reply.get('id')!=self.suspended_land
+                        or reply.get('session')!=engine_session or reply.get('accepted') is not True or reply.get('state')!=state):
+                        self.publish('suspended','Waiting for Forge to finish the land play.',resumeAttempt=request_id)
+                        return
                 decision=state.get('decision') if isinstance(state,dict) else None
-                opening_choice=False
-                if isinstance(decision,dict) and decision.get('kind')=='mulligan' and decision.get('seat')==1 and decision.get('token'):
-                    live_choice=read(self.ipc/'decision.json')
-                    opening_choice=(isinstance(live_choice,dict) and live_choice.get('session')==engine_session
-                                    and live_choice.get('token')==decision['token'] and live_choice.get('state')==state)
+                prompt_open=isinstance(decision,dict) and resumable_prompt(state,read(self.ipc/'decision.json'),engine_session)
             except (OSError,ValueError):
                 self.publish('suspended','Forge state is temporarily unavailable.',resumeAttempt=request_id)
                 return
             if (not isinstance(state,dict) or state.get('session')!=engine_session or state.get('gameOver') or state.get('fidelityGap')
-                or not (opening_choice or decision is None and state.get('canPass') is True and state.get('prioritySeat')==1)
+                or not (prompt_open or decision is None and state.get('canPass') is True and state.get('prioritySeat')==1)
                 or any((self.ipc/'requests').glob('*.json'))):
                 self.publish('suspended','Forge is still waiting for a stable position.',resumeAttempt=request_id)
                 return
             digest=hashlib.sha256(raw).hexdigest()
+            self.suspended_land=None
             if action=='suspend-live':
                 self.suspended_state=digest
                 self.publish('suspended','Match ready to resume')

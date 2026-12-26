@@ -53,6 +53,10 @@ public sealed class Plugin : BaseUnityPlugin
         if (!IsNetworkIsolated())
             throw new InvalidOperationException("Local host requires the independent zero-capability AppContainer lab.");
         _phase = "waiting-for-native-services";
+        NativeChoiceCaptions.Current=request=>_forge?.CaptionFor(request);
+        NativeChoiceCaptions.PodOpening=request=>_forge?.PodOpeningFor(request);
+        NativeChoiceCaptions.PaidTap=(id,group,ability)=>_forge?.PaidManaHint(id,group,ability);
+        HarmonyLib.Harmony.CreateAndPatchAll(typeof(NativeChoiceCaptions),"local.forge-arena.choice-captions");
         NativeCastAvailability.AuthoritativeCast=action=>_forge?.CanHighlightCast(action)==true;
         HarmonyLib.Harmony.CreateAndPatchAll(typeof(NativeCastAvailability),"local.forge-arena.cast-availability");
         HarmonyLib.Harmony.CreateAndPatchAll(typeof(NativeInputDiagnostics),"local.forge-arena.input-observation");
@@ -109,7 +113,7 @@ public sealed class Plugin : BaseUnityPlugin
             {
                 File.Delete(clientRequest);
                 if(papa?.CardDatabase==null)throw new InvalidOperationException("Prepare native assets before opening the client.");
-                if(_shell==null)_shell=new NativeClientShell(_root,papa,value=>{_events.Add(value);if(_events.Count>20)_events.RemoveAt(0);},this,()=>StartBoard(papa),()=>EndClientMatch(papa),()=>_forge!.ContinuePodSpectating(),()=>_forge?.ClientNotice,()=>_forge?.CanSuspend==true);
+                if(_shell==null)_shell=new NativeClientShell(_root,papa,value=>{_events.Add(value);if(_events.Count>20)_events.RemoveAt(0);},this,()=>StartBoard(papa),()=>EndClientMatch(papa),()=>_forge!.ContinuePodSpectating(),()=>_forge?.ClientNotice,()=>_forge?.Suspension??(false,null));
                 _shell.Open();_phase="native-local-client";
             }
             if(!_cardAssetProbeRunning && papa?.CardDatabase!=null && File.Exists(Path.Combine(_root,"card-assets.request.json")))
@@ -158,7 +162,7 @@ public sealed class Plugin : BaseUnityPlugin
             var scenes = Enumerable.Range(0, SceneManager.sceneCount).Select(i => SceneManager.GetSceneAt(i).name).ToArray();
             var game = UnityEngine.Object.FindFirstObjectByType<GameManager>();
             if(game!=null && game.CurrentGameState!=null && _forge!=null)NativeLoopPanel.Ensure(game,_forge);
-            if(game!=null && papa!=null && _forge?.IsCommanderPod==true)NativeCommanderPodView.Ensure(game,papa,()=>{if(_forge?.IsCommanderPod==true)_shell?.ShowPodDetails(_forge.PodDetails());});
+            if(game!=null && papa!=null && _forge?.IsCommanderPod==true)NativeCommanderPodView.Ensure(game,papa,_forge,()=>{if(_forge?.IsCommanderPod==true)_shell?.ShowPodDetails(_forge.PodDetails());});
             NativeInputDiagnostics.Enabled=File.Exists(Path.Combine(_root,"input-diagnostics.flag"));
             var nativeActionPath=Path.Combine(_root,"native-action.request.json");
             if(File.Exists(nativeActionPath))
@@ -233,6 +237,34 @@ public sealed class Plugin : BaseUnityPlugin
                     if(game?.CurrentGameState?.Id!=(uint?)action["nativeState"] || NativeCommanderPodView.Active?.IsReady!=true)throw new NativeQaRejectedException("Pod context changed; inspect again.");
                     if((string?)action["op"]=="pod_follow")NativeCommanderPodView.Active.ShowTable();
                     else NativeCommanderPodView.Active.ShowSeat((uint)action["seat"]!);
+                }
+                else if((string?)action["op"]=="browser_card" && NativeInputDiagnostics.Enabled)
+                {
+                    // QA uses the actual card chooser. Reject stale views, other players'
+                    // objects and any card outside this one pending selection.
+                    if(activeWorkflow is not Wotc.Mtga.DuelScene.Interactions.SelectN.SelectNWorkflow_Selection_Browser picker ||
+                       picker.AppliedState!=InteractionAppliedState.Applied || picker.GetType().Name!=(string?)action["expectedWorkflow"] ||
+                       game?.CurrentGameState?.Id!=(uint?)action["nativeState"] || picker.BaseRequest?.OriginalMessage?.SelectNReq is not { } options ||
+                       action["instanceId"]?.Type!=JTokenType.Integer || !options.Ids.Contains((uint)action["instanceId"]!))
+                        throw new NativeQaRejectedException("Native selection changed. Inspect again.");
+                    var matches=views.Where(view=>view.InstanceId==(uint)action["instanceId"]! && view.IsVisible && view.gameObject.activeInHierarchy &&
+                        view.CurrentCardHolder?.CardHolderType.ToString()=="CardBrowserDefault").ToArray();
+                    if(matches.Length!=1)throw new NativeQaRejectedException("Card is no longer uniquely visible in this chooser.");
+                    var selected=picker.GetType().GetMethod("CardBrowser_OnCardViewSelected",System.Reflection.BindingFlags.Instance|System.Reflection.BindingFlags.NonPublic);
+                    if(selected==null)throw new NativeQaRejectedException("This browser has no selectable card callback.");
+                    selected.Invoke(picker,new object[]{matches[0]});
+                }
+                else if((string?)action["op"]=="numeric_button")
+                {
+                    if(!NativeInputDiagnostics.Enabled || activeWorkflow is not NumericInputWorkflow ||
+                       activeWorkflow.AppliedState!=InteractionAppliedState.Applied || activeWorkflow.GetType().Name!=(string?)action["expectedWorkflow"] ||
+                       game?.CurrentGameState?.Id!=(uint?)action["nativeState"])throw new NativeQaRejectedException("Native number choice changed.");
+                    var selector=UnityEngine.Object.FindObjectsByType<View_ChooseXInterface>(FindObjectsSortMode.None)
+                        .SingleOrDefault(s=>s.gameObject.activeInHierarchy && s.name!="Repeat X selector");
+                    string field=(string?)action["step"] switch { "up"=>"_upArrowButton","down"=>"_downArrowButton","submit"=>"_confirmationButton",_=>throw new NativeQaRejectedException("Unsupported numeric control.") };
+                    var button=selector==null?null:typeof(View_ChooseXInterface).GetField(field,System.Reflection.BindingFlags.Instance|System.Reflection.BindingFlags.NonPublic)?.GetValue(selector) as UnityEngine.UI.Button;
+                    if(button==null || !button.gameObject.activeInHierarchy || !button.IsInteractable())throw new NativeQaRejectedException("Number control is not available.");
+                    button.onClick.Invoke();
                 }
                 else if((string?)action["op"]=="modal_card")
                 {

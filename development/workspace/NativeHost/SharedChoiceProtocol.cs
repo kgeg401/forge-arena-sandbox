@@ -55,6 +55,79 @@ internal static class SharedChoiceProtocol
         "graveyard"=>("ZoneType_Graveyard","SubZoneType_None"),
         _=>throw new NotSupportedException("Unmapped shared partition group "+name)
     };
+    // Native localization IDs from Arena 15161. Match the offered object,
+    // operation and bounds, never a card's name or Forge's English question.
+    private static JObject Prompt(int id)=>new JObject{["promptId"]=id};
+    private static JObject SelectionPrompt(string kind,JObject spec,Dictionary<int,JToken> options)
+    {
+        int min=Integer(spec["min"]),max=Integer(spec["max"]);
+        string? context=(string?)spec["context"];
+        if(kind=="look" && min==0 && max==0)return Prompt(104); // Acknowledge, no selectable card.
+        if(kind=="card-name")return Prompt(5209);
+        if(kind=="colors" && max==1)
+        {
+            if(context=="mana-color")return Prompt(80);
+            if(options.Values.All(o=>ColorType((string)o["color"]!)!=CardColor.Colorless))return Prompt(118);
+        }
+        if(kind is not ("entities" or "cards-effect" or "cards-zone" or "sacrifice" or "discard-effect"))return Prompt(23);
+        int players=options.Values.Count(o=>(string?)o["entityKind"]=="player");
+        if(players>0)return Prompt(players==options.Count && max==1?1437:97);
+        if(kind=="discard-effect" || kind=="cards-effect" && context=="discard-cost")
+        {
+            if(min==max && min>0)
+            {
+                // Same pluralization slot as the native cleanup discard.
+                var p=Prompt(14);
+                p["parameters"]=new JArray(new JObject{["parameterName"]="NumberOfCards",["type"]="ParameterType_Number",["numberValue"]=min});
+                return p;
+            }
+            if(min==0 && max>0 && max==options.Count)return Prompt(1480);
+            if(min==0 && max is 2 or 3)return Prompt(max==2?4064:1293);
+        }
+        if(min==max && min>0)
+        {
+            if(kind=="sacrifice" || kind=="cards-effect" && context=="sacrifice-cost")
+                return Prompt(min switch{1=>1781,2=>2930,_=>97});
+            if(kind=="cards-effect")
+            {
+                if(context=="tap-cost" && min==1)return Prompt(14426);
+                if(context=="return-cost" && min==1)return Prompt(1499);
+                if(context=="exile-cost")return Prompt(min switch{1=>1117,2=>1045,3=>3700,_=>12352});
+            }
+            if(min==2)return Prompt(193);
+        }
+        return Prompt(max==1?2428:97);
+    }
+
+    // Leave source order and ordinal labels intact. For two different effects
+    // from the same source, distinguish them with the supplied visible rule.
+    // Never add an extra prompt parameter: its position is the response ID.
+    private static string[] EffectLabels(JToken[] options,string[] labels)
+    {
+        var result=(string[])labels.Clone();
+        for(int i=0;i<options.Length;i++)
+        {
+            var option=options[i];var label=labels[i];int mark=label.LastIndexOf(" (#",StringComparison.Ordinal);
+            if(mark<1 || !label.EndsWith(")",StringComparison.Ordinal) ||
+               !int.TryParse(label.Substring(mark+3,label.Length-mark-4),out int ordinal) || ordinal!=i+1 ||
+               option["effectSourceForgeId"]?.Type!=JTokenType.Integer || option["description"]?.Type!=JTokenType.String ||
+               (bool?)option["identityVisible"]==false || (int?)option["privateToSeat"] is int seat && seat!=1)continue;
+            string text=(string)option["description"]!;
+            // Source IDs and trigger diagnostics such as [Phase: …] aren't UI.
+            int bracket=text.IndexOf('[');if(bracket>=0)text=text.Substring(0,bracket);
+            string name=label.Substring(0,mark);
+            text=System.Text.RegularExpressions.Regex.Replace(text,@"\s*\([0-9]+\)(?=:|$)","").Trim();
+            if(text.StartsWith(name+":",StringComparison.Ordinal))text=text.Substring(name.Length+1).TrimStart();
+            if(text.Length==0 || text.Any(char.IsControl) || text.Contains('<') || text.Contains('>'))continue;
+            text=text.Replace("CARDNAME",name).Replace("NICKNAME",name);
+            if(text.Length>84){int cut=text.LastIndexOf(' ',80);if(cut<20)continue;text=text.Substring(0,cut)+"…";}
+            result[i]=label+" — "+text;
+        }
+        return result.Distinct(StringComparer.Ordinal).Count()==labels.Length?result:labels;
+    }
+    internal static bool CanCancelX(JObject spec)=>(string?)spec["type"]=="number" &&
+        (string?)spec["context"]=="announce-x" && spec["cancelX"]?.Type==JTokenType.Boolean && (bool)spec["cancelX"]!;
+
     public static JObject Request(JObject decision,Func<int,int> cardId,uint stateId,uint messageId,int playerCount=4)
     {
         var spec=Spec(decision);var options=Options(spec);string kind=(string)spec["type"]!;
@@ -71,7 +144,10 @@ internal static class SharedChoiceProtocol
         else if(kind=="number")
         {
             int min=Integer(spec["min"]),max=Integer(spec["max"]);if(min<0 || max<min)throw new NotSupportedException("Arena numeric control cannot represent these bounds");
-            payload=new JObject{["minValue"]=min,["maxValue"]=max,["stepSize"]=1,["numericInputType"]="NumericInputType_ChooseAnyAmount"};
+            // X is a value, not the total cost (e.g. {X}{X}). Keep ordinary
+            // amount, die, and counter choices on the generic control.
+            bool chooseX=(string?)spec["context"]=="announce-x" && spec["sourceForgeId"]!=null;
+            payload=new JObject{["minValue"]=min,["maxValue"]=max,["stepSize"]=1,["numericInputType"]=chooseX?"NumericInputType_ChooseX":"NumericInputType_ChooseAnyAmount"};
             type="GREMessageType_NumericInputReq";key="numericInputReq";
         }
         else if(kind=="confirm")
@@ -99,6 +175,8 @@ internal static class SharedChoiceProtocol
                 int energyPrompt=amount switch {1=>1151,2=>1150,3=>12672,4=>13635,_=>0};
                 if(energyPrompt!=0)payload["prompt"]=new JObject{["promptId"]=energyPrompt};
             }
+            else if((string?)spec["context"]=="discard-hand-payment")
+                payload["prompt"]=new JObject{["promptId"]=1079};
             else if((string?)spec["context"]=="return-payment")
             {
                 // Original Prompts 3641 / LocId 103017 names the actual card
@@ -133,7 +211,14 @@ internal static class SharedChoiceProtocol
         {
             var values=options.Values.ToArray();int min=Integer(spec["min"]),max=Integer(spec["max"]);var labels=values.Select(o=>(string)o["label"]!).ToArray();
             if(min<0 || max<min || max>values.Length || labels.Any(string.IsNullOrWhiteSpace) || labels.Distinct(StringComparer.Ordinal).Count()!=labels.Length || (bool?)spec["repeats"]!=false)throw new InvalidDataException("Invalid explicit native ability choice");
-            payload=new JObject{["minSel"]=min,["maxSel"]=max,["context"]="SelectionContext_Resolution",["optionContext"]="OptionContext_Resolution",["listType"]="SelectionListType_Dynamic",["idType"]="IdType_PromptParameterIndex",["ids"]=new JArray(Enumerable.Range(0,values.Length)),["validationType"]="SelectionValidationType_NonRepeatable",["prompt"]=new JObject{["promptId"]=Integer(spec["nativePromptId"]),["parameters"]=new JArray(labels.Select((label,index)=>new JObject{["parameterName"]="option"+index,["type"]="ParameterType_NonLocalizedString",["stringValue"]=label}))}};
+            int promptId=Integer(spec["nativePromptId"]);
+            if(kind=="options" && promptId==23)
+            {
+                if((string?)spec["context"]=="replacement-order" && min==1 && max==1)promptId=74;
+                if((string?)spec["context"]=="optional-costs" && max==1)promptId=1103;
+                labels=EffectLabels(values,labels);
+            }
+            payload=new JObject{["minSel"]=min,["maxSel"]=max,["context"]="SelectionContext_Resolution",["optionContext"]="OptionContext_Resolution",["listType"]="SelectionListType_Dynamic",["idType"]="IdType_PromptParameterIndex",["ids"]=new JArray(Enumerable.Range(0,values.Length)),["validationType"]="SelectionValidationType_NonRepeatable",["prompt"]=new JObject{["promptId"]=promptId,["parameters"]=new JArray(labels.Select((label,index)=>new JObject{["parameterName"]="option"+index,["type"]="ParameterType_NonLocalizedString",["stringValue"]=label}))}};
             type="GREMessageType_SelectNReq";key="selectNReq";
         }
         else if(kind=="type")
@@ -174,21 +259,26 @@ internal static class SharedChoiceProtocol
         }
         else if(kind=="order")
         {
-            if((string?)spec["destination"]!="Library" && (string?)spec["destination"]!="Graveyard" && (string?)spec["destination"]!="Exile" && (string?)spec["destination"]!="Battlefield")throw new NotSupportedException("Unmapped ordering zone");
+            bool processingOrder=(string?)spec["destination"]=="None" && (bool?)spec["processingOrder"]==true;
+            if(!processingOrder && (string?)spec["destination"]!="Library" && (string?)spec["destination"]!="Graveyard" && (string?)spec["destination"]!="Exile" && (string?)spec["destination"]!="Battlefield")throw new NotSupportedException("Unmapped ordering zone");
             payload=new JObject{["ids"]=new JArray(options.Values.Select(o=>NativeId(o,cardId,playerCount))),["orderingContext"]="OrderingContext_None"};type="GREMessageType_OrderReq";key="orderReq";
         }
         else throw new NotSupportedException("Native shared choice requires an explicit presentation binding: "+kind);
         // The shipped Unity workflow classifiers dereference ReqPrompt even
         // for instance-id choices. A parser-only replay accepts a null prompt,
         // but the original SelectNWorkflowTranslation cannot render it.
-        // Pinned owned Prompts: 2428="Choose a card.", 23="Choose options.".
         if(type=="GREMessageType_SelectNReq" && payload["prompt"]==null)
-            payload["prompt"]=new JObject{["promptId"]=payload["idType"]?.ToString()=="IdType_InstanceId" && (int)payload["maxSel"]!<=1?2428:23};
+            payload["prompt"]=SelectionPrompt(kind,spec,options);
         if(kind!="modes" && kind!="order" && spec["sourceForgeId"]!=null)payload["sourceId"]=cardId(Integer(spec["sourceForgeId"]));
-        var message=new JObject{["type"]=type,["systemSeatIds"]=new JArray(1),["msgId"]=messageId,["gameStateId"]=stateId,["allowCancel"]="AllowCancel_No",[key]=payload};
+        var message=new JObject{["type"]=type,["systemSeatIds"]=new JArray(1),["msgId"]=messageId,["gameStateId"]=stateId,["allowCancel"]=CanCancelX(spec)?"AllowCancel_Abort":"AllowCancel_No",[key]=payload};
         // BaseUserRequest.Prompt comes from the envelope; ReqPrompt comes from
         // SelectNReq. Both original UI paths need the same bound instruction.
         if(payload["prompt"] is JObject prompt)message["prompt"]=prompt.DeepClone();
+        else if(kind=="order")message["prompt"]=Prompt((string?)spec["destination"] switch{"Graveyard"=>85,"Library"=>86,_=>42});
+        else if(kind=="number" && (string?)spec["context"]=="announce-x")message["prompt"]=Prompt(51);
+        else if(kind=="partition")message["prompt"]=Prompt((string?)spec["groups"]![1]=="bottom"?92:129);
+        else if(kind=="piles")message["prompt"]=Prompt(165);
+        else if(kind=="modes")message["prompt"]=Prompt(83);
         return message;
     }
 

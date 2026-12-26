@@ -8,6 +8,12 @@ class Program {
  s.Update(ten,3,2);Check(s.Watched==2&&s.Pinned==9,"block overrides view");s.Update(ten,3);Check(s.Watched==9,"pin restored after block");
  s.Follow();s.Update(ten,3);Check(s.Watched==3&&s.Following,"follow resumes");s.Inspect(9);s.Update(ten.Where(x=>x!=9).ToArray(),5);Check(s.Watched==5&&s.Following,"eliminated pin fallback");
  s.Inspect(1);Check(s.Visible(1)&&!s.Visible(3),"local inspection");s.Follow();s.Update(ten,1);Check(s.Watched!=1,"local turn opponent fallback");
+ s.Update(ten,10);s.Update(ten,1);s.Inspect(9);s.Update(ten,1);s.Follow();s.Update(ten,1);
+ Check(s.Pinned==0 && s.Following && s.Watched==10,"return to original board during own main phase");
+ s.Inspect(5);s.Update(ten,8);s.Update(ten,1);s.Follow();s.Update(ten,1);
+ Check(s.Watched==8,"live turn tracked behind a pin");
+ s.Inspect(6);s.Update(ten,1,9);s.Follow();s.Update(ten,1,9);Check(s.Watched==9,"follow respects pending blocks");
+ s.Update(ten.Where(x=>x!=8).ToArray(),1);Check(s.Watched==2,"eliminated automatic opponent fallback");
  Check(s.Update(new uint[]{1,4,6,10},10)&&!s.Rail&&s.Watched==0&&s.Pinned==0,"four survivor table");
  s.Update(new uint[]{1,6,10},6);Check(s.Visible(10)&&!s.Rail,"three survivor table");s.Update(new uint[]{1,10},10);Check(!s.Rail,"duel table");
  bool rejected=false;try{s.Update(new uint[]{1,1},1);}catch(ArgumentException){rejected=true;}Check(rejected,"duplicate roster rejects");

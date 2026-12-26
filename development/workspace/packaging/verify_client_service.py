@@ -6,7 +6,7 @@ from unittest.mock import patch
 APP=Path(__file__).resolve().parent
 if not (APP/'ForgeBackend').is_dir():APP=APP.parent
 sys.path.insert(0,str(APP/'ForgeBackend'))
-from client_service import Coordinator,NativeLifetime,RequestRejected,atomic,parse_local_deck,service_lock
+from client_service import Coordinator,NativeLifetime,RequestRejected,atomic,parse_local_deck,resumable_prompt,service_lock
 
 # This checker uses authored baseline deck/protocol fixtures only. A public
 # checkout includes a pinned experimental recipe, whose production loader must
@@ -134,6 +134,58 @@ with tempfile.TemporaryDirectory(prefix='forge-coordinator-') as temp:
         atomic(c.ipc/'decision.json',choice)
         submit(request('resume-live',matchRequestId=first['id']))
         check('A verified local mulligan can reopen on the same original decision',c.phase=='ready' and c.process is owner and json.loads((c.ipc/'state.json').read_bytes())==opening)
+        submit(request('match-started',matchRequestId=first['id']))
+        payment=dict(type='confirm',context='life-payment',landEntryPayment=True,lifeAmount=2,
+                     lifeBefore=20,lifeAfter=18,landName='Watery Grave',sourceForgeId=38)
+        decision=dict(kind='choice',seat=1,token=str(uuid.uuid4()),choice=payment)
+        offer={**position,'canPass':False,'decision':decision,'life':20,
+               'hand':[dict(forgeId=38,name='Watery Grave',owner=1)]}
+        prompt=dict(session=offer['session'],token=decision['token'],state=offer,parentRequestId='arena_'+uuid.uuid4().hex)
+        atomic(c.ipc/'state.json',offer)
+        atomic(c.ipc/'decision.json',prompt)
+        submit(request('suspend-live',matchRequestId=first['id']))
+        check('The live land prompt is eligible for suspension',c.phase=='suspended' and c.suspended_state)
+        for label,change in [('stale token',dict(token=str(uuid.uuid4()))),('missing action',dict(parentRequestId=None)),
+                             ('different engine',dict(session='unrelated')),('different position',dict(state=position))]:
+            atomic(c.ipc/'decision.json',{**prompt,**change})
+            submit(request('resume-live',matchRequestId=first['id']))
+            check('Land prompt stays suspended on '+label,c.phase=='suspended' and c.process is owner)
+        atomic(c.ipc/'decision.json',prompt)
+        submit(request('resume-live',matchRequestId=first['id']))
+        check('The same unanswered land prompt reopens without replaying the land',
+              c.phase=='ready' and c.process is owner and json.loads((c.ipc/'decision.json').read_bytes())==prompt
+              and json.loads((c.ipc/'state.json').read_bytes())==offer and not any((c.ipc/'requests').glob('*.json')))
+        submit(request('match-started',matchRequestId=first['id']))
+        for label,change in [('network match',dict(networkMatch=True)),('changed life',dict(life=19)),
+                             ('absent land',dict(hand=[])),('ambiguous land',dict(hand=offer['hand']*2)),
+                             ('wrong seat',dict(decision={**decision,'seat':2})),
+                             ('other life payment',dict(decision={**decision,'choice':{**payment,'landEntryPayment':False}}))]:
+            state={**offer,**change}
+            check('Direct land recovery excludes '+label,
+                  not resumable_prompt(state,{**prompt,'state':state},offer['session']))
+        atomic(c.ipc/'state.json',position)
+        pending_land='arena_'+uuid.uuid4().hex
+        submit(request('suspend-live',matchRequestId=first['id'],pendingLand='../unrelated'))
+        check('An invalid pending land path cannot enter suspension',c.phase=='playing' and c.process is owner)
+        submit(request('suspend-live',matchRequestId=first['id'],pendingLand=pending_land))
+        submit(request('resume-live',matchRequestId=first['id']))
+        check('The old priority snapshot is not resumable while a known land reply is missing',
+              c.phase=='suspended' and c.process is owner and c.suspended_land==pending_land)
+        landed={**position,'landsPlayed':5}
+        landing_reply=dict(id=pending_land,session=position['session'],accepted=True,state=landed)
+        reply_path=c.ipc/'responses'/f'{pending_land}.json'
+        reply_path.parent.mkdir(exist_ok=True)
+        atomic(reply_path,landing_reply)
+        submit(request('resume-live',matchRequestId=first['id']))
+        check('A land reply alone cannot resume an older published position',c.phase=='suspended' and c.process is owner)
+        atomic(c.ipc/'state.json',landed)
+        atomic(reply_path,{**landing_reply,'session':str(uuid.uuid4())})
+        submit(request('resume-live',matchRequestId=first['id']))
+        check('An unrelated owner reply does not settle a pending land',c.phase=='suspended' and c.process is owner)
+        atomic(reply_path,landing_reply)
+        submit(request('resume-live',matchRequestId=first['id']))
+        check('The exact accepted land reply and authoritative position can resume',
+              c.phase=='ready' and c.process is owner and c.suspended_land is None)
         submit(request('match-started',matchRequestId=first['id']))
         submit(request('match-ended',matchRequestId=first['id']));check('Match end requests graceful shutdown',c.phase=='stopping' and (c.ipc/'stop.request').exists())
         engines[0].code=0;c.tick();check('Engine shutdown releases the coordinator for another game',c.phase=='idle' and c.process is None)

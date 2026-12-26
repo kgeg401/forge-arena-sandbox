@@ -6,6 +6,7 @@ from pathlib import Path
 import argparse,hashlib,json,sqlite3,re,html,unicodedata,collections,copy
 from token_presentation_aliases import add_token_presentation_aliases
 from arena_catalog import clean_name
+from experimental_cards import effective_choice_fields
 p=argparse.ArgumentParser(description=__doc__)
 for k in ('database','projection','manifest','output','report'):p.add_argument('--'+k,type=Path,required=True)
 p.add_argument('--allow-incomplete-research',action='store_true',help='Write a research-only candidate with explicit unresolved binding records; never a release manifest')
@@ -56,6 +57,9 @@ def normalized(text,name):
     # Parenthetical reminder prose is display text, not a separate rule identity.
     text=re.sub(r'\([^()]*\)','',text)
     text=text.replace('enters the battlefield','enters').replace("exile all cards from target player's graveyard", "exile target player's graveyard")
+    # Current Arena adds this explicit chooser wording to sacrifice clauses;
+    # Forge's sacrifice action still owns who chooses the permanent.
+    text=re.sub(r'(sacrifices? (?:a|an) [^.;\n]+?) of their choice',r'\1',text)
     text=text.replace('NICKNAME','CARDNAME')
     text=re.sub(r'\bthis (?:artifact|creature|enchantment|token|card)\b','CARDNAME',text,flags=re.I)
     text=re.sub(r'\s+([.,;:])',r'\1',text)
@@ -92,6 +96,13 @@ def descriptions(text,name):
 missing=[];modal_missing=[];counts=collections.Counter();tokens_linked=collections.defaultdict(list);original=copy.deepcopy(manifest)
 for name,source in projection['cards'].items():
     card=manifest['cards'][name];rows=ability_rows(card);bindings=card.setdefault('abilityBindings',{});activated={};bindings['activated']=activated;trigger_map={};description_map={};mana_map={}
+    # The spell's printed copy rule also owns its generated end-step exile.
+    expiry=[a for a in source['abilities'] if a['spell'] and a['api']=='CopyPermanent' and a['params'].get('AtEOT')=='Exile']
+    if len(expiry)==1:
+        body=normalized(expiry[0]['params']['SpellDescription'],name)
+        matches=[r for r in rows if r['Id']==card['abilityId'] and normalized(r['EnglishText'],name).endswith(body)]
+        if len(matches)!=1:raise ValueError('Copy expiry lacks its exact printed source rule: '+name)
+        bindings['copyExpiryTrigger']=matches[0]['Id']
     for ability in source['abilities']:
         if not ability['activated']:continue
         native=[r for r in rows if r['Category']==1 and bool(r['SubCategory']==1)==ability['mana']]
@@ -182,8 +193,6 @@ for name,source in projection['cards'].items():
         if len(set(ids))==1:activated[api]=ids[0]
     bindings.pop('trigger',None)
     if len(set(trigger_map.values()))==1:bindings['trigger']=next(iter(trigger_map.values()))
-    card['targetPromptId']=10
-    if name=='Bojuka Bog':card['targetPromptId']=1019
     c=dict(db.execute('SELECT * FROM Cards WHERE GrpId=?',(card['grpId'],)).fetchone())
     for pair in filter(None,c['AbilityIdToLinkedTokenGrpId'].split(',')):
         raw=pair.split(':');
@@ -208,6 +217,7 @@ for name,source in projection['cards'].items():
             if len(mapped)==len(ability.get('modes',[])) and mapped:candidates.append(dict(parentAbilityId=parent['Id'],choices=mapped))
         if len(candidates)==1:card['modalBinding']=candidates[0];counts['modal cards bound']+=1
         else:modal_missing.append(dict(name=name,source=ability.get('modes'),native=[dict(id=r['Id'],text=r['EnglishText'],children=r['ModalChildIds']) for r in parents]))
+    card.update(effective_choice_fields(card, {'targetPromptId': 1019 if name=='Bojuka Bog' else 10}))
 
 # Complete a role only when exact matches leave one source and one native slot.
 # This covers split Forge subabilities represented by one printed native rule.
@@ -389,6 +399,15 @@ for key,text in [('protection from colorless','Protection from colorless'),*[(f'
     rows=[r[0] for r in db.execute('SELECT a.Id FROM Abilities a JOIN Localizations_enUS l ON a.TextId=l.LocId AND l.Formatted=1 WHERE a.Category=3 AND l.Loc=?',(text,))]
     if len(rows)!=1:raise ValueError('Ambiguous original protection keyword '+text)
     manifest['keywordAbilityIds'][key]=rows[0]
+# Undying is a triggered keyword (Category 2), so the literal static-keyword
+# inventory cannot discover it. Keep its owned identity when granted by Mikaeus.
+undying=[r[0] for r in db.execute('SELECT a.Id FROM Abilities a JOIN Localizations_enUS l ON a.TextId=l.LocId AND l.Formatted=1 WHERE a.Category=2 AND l.Loc=?',('Undying',))]
+if len(undying)!=1:raise ValueError('Undying has no unique owned native triggered keyword')
+manifest['keywordAbilityIds']['undying']=undying[0]
+# Granted flashback uses the generic owned keyword; Forge supplies each cost.
+flashback=[r[0] for r in db.execute('SELECT a.Id FROM Abilities a JOIN Localizations_enUS l ON a.TextId=l.LocId AND l.Formatted=1 WHERE a.Category=3 AND a.BaseId=0 AND l.Loc=?',('Flashback',))]
+if len(flashback)!=1:raise ValueError('Flashback has no unique owned native keyword')
+manifest['keywordAbilityIds']['flashback']=flashback[0]
 if 'Underworld Breach' in projection['cards']:
     # Its owned static ability explicitly references this generic keyword;
     # individual escape costs are supplied by the original Forge keyword.

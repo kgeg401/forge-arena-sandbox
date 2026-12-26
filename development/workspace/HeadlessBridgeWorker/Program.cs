@@ -345,6 +345,8 @@ internal static class Program
                             int count=((JArray)decision!["assignments"]!).Count;
                             if(count<(int)decision["minTargets"]! || count>(int)decision["maxTargets"]!)throw new InvalidOperationException("Native target submit is disabled outside the required bounds");submit.SubmitTargets();
                         }
+                        else if(op=="cancel_x" && decision!=null && (string?)request["decisionToken"]==(string?)decision["token"] &&
+                                interaction is NumericInputRequest numeric && numeric.CanCancel)numeric.Cancel();
                         else if(op=="cancel_targets" && interaction is SelectTargetsRequest cancel)cancel.Cancel();
                         else if(op=="cancel_assign_damage" && interaction is DistributionRequest distribution)distribution.Cancel();
                         else if(interaction is ActionsAvailableRequest actions)
