@@ -115,7 +115,8 @@ internal static class NativeChoiceDriver
             case SelectNRequest selection:selection.SubmitSelection(assignments.Select(Native));break;
             case OrderRequest order:order.SubmitOrder(assignments.Select(Native));break;
             case NumericInputRequest numeric:numeric.SubmitValue(checked((uint)(int)assignments[0]!["number"]!));break;
-            case CastingTimeOptionRequest casting:
+            // Arena can wrap one modal child in a CastingTimeOptionsRequest.
+            case BaseUserRequest casting when casting is CastingTimeOptionRequest || casting.GetType().FullName=="GreClient.Rules.CastingTimeOptionsRequest":
                 var modal=(object)casting as CastingTimeOption_ModalRequest;
                 if(modal==null)
                 {

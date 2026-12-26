@@ -34,6 +34,22 @@ internal sealed class NativeClientDialogs
     {
         if(IsOpen && ((TMP_Text)AccessTools.Field(typeof(SystemMessageView),"_titleText").GetValue(_view)).text=="Local match display stopped")_view!.Hide();
     }
+    private const string WaitingTitle="Waiting for your match";
+    public void ShowServiceDelay()
+    {
+        if(IsOpen)return;
+        EnsureView();_view!.SetTitle(WaitingTitle);
+        _view.SetMessage("The local match service is taking longer than usual. This message will close automatically when it responds.");
+        _view.SetDetails("You can wait here without repeating your last move.");
+        // Neither Enter nor Escape should close the application on a short delay.
+        _view.CreateButtons(new List<SystemMessageManager.SystemMessageButtonData>{
+            new SystemMessageManager.SystemMessageButtonData{Text="Exit client",HideOnClick=true,Callback=()=>Application.Quit()}});
+        _view.Show();
+    }
+    public void DismissServiceDelay()
+    {
+        if(IsOpen && ((TMP_Text)AccessTools.Field(typeof(SystemMessageView),"_titleText").GetValue(_view)).text==WaitingTitle)_view!.Hide();
+    }
     public bool NameInputFocused=>_input!=null && _input.isFocused;
     private IEnumerable<SystemMessageButtonView> ActiveButtons()
     {

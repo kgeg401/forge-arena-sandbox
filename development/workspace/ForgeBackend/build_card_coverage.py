@@ -9,6 +9,7 @@ from datetime import datetime, timezone
 import hashlib, html, json, re, sqlite3, unicodedata, zipfile
 from runtime_paths import ROOT, DB, FORGE_SCRIPTS, SUPPORT_POLICY
 from arena_catalog import clean_name, indexed_printings
+from experimental_cards import spell_target_prompt
 
 from runtime_paths import DATABASE_SHA256 as EXPECTED
 FORGE=FORGE_SCRIPTS
@@ -158,7 +159,8 @@ def build():
         runtime[name]['abilityBindings']=bindings
         prompt_binding=policy.get('targetPromptBindings',{}).get(name)
         if prompt_binding is not None:
-            runtime[name]['targetPromptId']=checked_target_prompt(db,name,prompt_binding)
+            prompt=checked_target_prompt(db,name,prompt_binding)
+            runtime[name]['targetPromptId']=spell_target_prompt(prompt,definitions[match['forgeScripts'][0]]['text'])
     for token in policy['tokens']:
         r=all_rows[token['arenaGrpId']];source=all_rows[policy['preferredPrintings'][token['sourceName']]]
         links=dict(p.split(':') for p in source['AbilityIdToLinkedTokenGrpId'].split(',') if p)

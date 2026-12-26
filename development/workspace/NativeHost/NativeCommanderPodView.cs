@@ -75,13 +75,13 @@ internal sealed class NativeCommanderPodView : MonoBehaviour
     internal bool IsReady => _game != null && _game.CurrentGameState != null && SeatCount >= 3 && _game.CurrentGameState.GameInfo?.Stage == GameStage.Play;
     internal bool Owns(CardHolderBase holder) => ReferenceEquals(HolderGame.GetValue(holder), _game);
     internal bool Owns(PlayerFocusController_Quadrant focus) => ReferenceEquals(focus, _focus);
-    public static void Ensure(GameManager game, PAPA papa, Action showDetails)
+    public static void Ensure(GameManager game, PAPA papa, ForgeLandBridge match, Action showDetails)
     {
         if (game.GetComponent<NativeCommanderPodView>() != null || game.CurrentGameState==null || game.CurrentGameState.Players.Count < 3) return;
         var view = game.gameObject.AddComponent<NativeCommanderPodView>();
-        try { view.Initialize(game, papa, showDetails); } catch { UnityEngine.Object.Destroy(view); throw; }
+        try { view.Initialize(game, papa, match, showDetails); } catch { UnityEngine.Object.Destroy(view); throw; }
     }
-    private void Initialize(GameManager game, PAPA papa, Action showDetails)
+    private void Initialize(GameManager game, PAPA papa, ForgeLandBridge match, Action showDetails)
     {
         _game = game; _papa = papa; _showDetails = showDetails;
         _focus = game.Context.Get<IPlayerFocusController>() as PlayerFocusController_Quadrant ?? throw new NotSupportedException("Native pod camera is unavailable");
@@ -93,7 +93,7 @@ internal sealed class NativeCommanderPodView : MonoBehaviour
         _alive=_layout.Alive;
         _spectator.Update(_alive,_game.CurrentGameState.ActivePlayer?.InstanceId??0);
         _focusedSeat=Rail?_spectator.Watched:0;
-        Active = this; BuildControls(); BuildLanes();
+        Active = this; BuildControls(match); BuildLanes();
         foreach(var holder in UnityEngine.Object.FindObjectsByType<CardHolderBase>(FindObjectsSortMode.None))if(Owns(holder))_holders.Add(holder);
     }
     internal Vector3 NativeOffset(uint seat)
@@ -231,11 +231,12 @@ internal sealed class NativeCommanderPodView : MonoBehaviour
         _layoutWidth=Screen.width;_layoutHeight=Screen.height;
         float scale=_hud.GetComponent<Canvas>().scaleFactor;if(scale<=0)return;_layoutScale=scale;
         if(Rail){AlignRail();return;}
-        Place(_navPanel,new Vector2(0,1),new Vector2(18,-18),new Vector2(174,62));
-        Place(_turnPanel,new Vector2(0,1),new Vector2(18,-88),new Vector2(174,112));
-        Place(_detailsPanel,new Vector2(0,1),new Vector2(18,-208),new Vector2(174,38));
+        float sidebar=Mathf.Clamp(Screen.width/scale*.115f,174,214);
+        Place(_navPanel,new Vector2(0,1),new Vector2(18,-18),new Vector2(sidebar,62));
+        Place(_turnPanel,new Vector2(0,1),new Vector2(18,-88),new Vector2(sidebar,112));
+        Place(_detailsPanel,new Vector2(0,1),new Vector2(18,-208),new Vector2(sidebar,38));
         _detailsPanel.gameObject.SetActive(true);_navTitle.text="Table view";
-        HeaderText(174,112);
+        HeaderText(sidebar,112);
         Place(_seats[1].Root,Vector2.zero,new Vector2(24,126),new Vector2(360,88));
         ArrangeSeat(_seats[1],360);
         var delta=CameraPosition(true)-_camera.position;var centers=new Dictionary<uint,float>();var visible=_layout.Opponents;
@@ -311,7 +312,7 @@ internal sealed class NativeCommanderPodView : MonoBehaviour
             if(avatar.transform.localScale!=scale)avatar.transform.localScale=scale;
         }
     }
-    private void BuildControls()
+    private void BuildControls(ForgeLandBridge match)
     {
         var fonts=Resources.FindObjectsOfTypeAll<TMP_FontAsset>();
         _font=fonts.FirstOrDefault(f=>f.name=="Font_Title")??throw new NotSupportedException("The installed Arena title font is unavailable");
@@ -319,8 +320,8 @@ internal sealed class NativeCommanderPodView : MonoBehaviour
         foreach(var sprite in Resources.FindObjectsOfTypeAll<Sprite>())if(!_sprites.ContainsKey(sprite.name))_sprites[sprite.name]=sprite;
         _hud=new GameObject("Commander pod shared table",typeof(RectTransform),typeof(Canvas),typeof(CanvasScaler),typeof(GraphicRaycaster));_hud.transform.SetParent(_game.transform,false);
         var canvas=_hud.GetComponent<Canvas>();canvas.renderMode=RenderMode.ScreenSpaceOverlay;canvas.sortingOrder=31000;
-        var scaler=_hud.GetComponent<CanvasScaler>();scaler.uiScaleMode=CanvasScaler.ScaleMode.ScaleWithScreenSize;scaler.referenceResolution=new Vector2(1920,1080);scaler.matchWidthOrHeight=.5f;
-        for(uint seat=1;seat<=SeatCount;seat++)BuildSeat(seat);
+        var scaler=_hud.GetComponent<CanvasScaler>();scaler.uiScaleMode=CanvasScaler.ScaleMode.ScaleWithScreenSize;scaler.referenceResolution=new Vector2(1920,1080);scaler.screenMatchMode=CanvasScaler.ScreenMatchMode.Expand;
+        for(uint seat=1;seat<=SeatCount;seat++)BuildSeat(seat,match.PodCommander(seat));
         _turnPanel=Panel("Turn and priority",_hud.transform,new Vector2(0,1),Vector2.zero,new Vector2(336,86),new Color(.015f,.018f,.022f,.78f));
         _turnAccent=Art("Turn accent",_turnPanel,"GradientFadeBacker",new Vector2(.5f,0),new Vector2(0,0),new Vector2(300,2),Gold);
         _turn=Text("Turn",_turnPanel,new Vector2(.5f,1),new Vector2(0,-4),new Vector2(312,60),22,TextAlignmentOptions.Center);_turn.font=_font;Fit(_turn,16,22);
@@ -333,9 +334,13 @@ internal sealed class NativeCommanderPodView : MonoBehaviour
         var details=Text("Commander damage  [F5]",_detailsPanel,new Vector2(.5f,.5f),Vector2.zero,new Vector2(316,28),16,TextAlignmentOptions.Center);Fit(details,12,16);
         _hud.SetActive(false);
     }
-    private void BuildSeat(uint seat)
+    private void BuildSeat(uint seat,string commander)
     {
         var panel=Panel("Commander pod seat "+seat,_hud.transform,new Vector2(0,1),Vector2.zero,new Vector2(336,78),new Color(.015f,.018f,.024f,.82f));
+        // Keep a dark base behind the counts on bright playmats.
+        var back=panel.GetComponent<Image>();back.sprite=null;back.type=Image.Type.Simple;
+        var shade=Art("Seat shading",panel,"GradientBackerR",new Vector2(.5f,.5f),Vector2.zero,new Vector2(336,78),new Color(.06f,.07f,.09f,.4f));
+        Stretch(shade.rectTransform);
         uint selected=seat;var button=ClickArea(panel,()=>ClickSeat(selected));
         var accent=Art("Arena selection edge",panel,"BannerFrame_Rounded",new Vector2(.5f,.5f),Vector2.zero,new Vector2(336,78),new Color(.72f,.60f,.38f,.35f));
         Stretch(accent.rectTransform);button.targetGraphic=accent;
@@ -355,12 +360,12 @@ internal sealed class NativeCommanderPodView : MonoBehaviour
         var lifeBacker=Art("Native life medallion",panel,"ZoneCount_Backer",new Vector2(0,1),new Vector2(22,-49),new Vector2(42,28),new Color(.065f,.063f,.054f,1));
         var life=Text("Life",panel,new Vector2(0,1),new Vector2(22,-48),new Vector2(42,30),26,TextAlignmentOptions.Center);life.font=_font;Fit(life,10,26);
         var title=Text("Name",panel,new Vector2(0,1),new Vector2(88,-3),new Vector2(240,29),23,TextAlignmentOptions.MidlineLeft);title.font=_font;Fit(title,18,23);
-        var status=Text("Status",panel,new Vector2(0,1),new Vector2(88,-30),new Vector2(240,22),16,TextAlignmentOptions.MidlineLeft);Fit(status,13,16);
+        var status=Text("Status",panel,new Vector2(0,1),new Vector2(88,-30),new Vector2(240,22),16,TextAlignmentOptions.MidlineLeft);Fit(status,14,18);status.richText=false;title.richText=false;
         var hand=ZoneReadout(panel,"Hand","icon_count_hand");var library=ZoneReadout(panel,"Library","icon_count_library");
         var graveyard=ZoneButton(panel,"Graveyard","icon_count_graveyard",()=>OpenPublicZone(selected,ZoneType.Graveyard));
         var exile=ZoneButton(panel,"Exile","icon_count_exile",()=>OpenPublicZone(selected,ZoneType.Exile));
         var target=ZoneButton(panel,"Target",null,()=>SelectPlayer(selected));target.root.gameObject.SetActive(false);Skin(target.root.GetComponent<Image>(),"MainButton_OutlineDarkFill",new Color(.5f,.8f,.9f,1));
-        _seats[seat]=new SeatPanel{Root=panel,Button=button,Background=panel.GetComponent<Image>(),Accent=accent,Portrait=portrait,Title=title,Life=life,Counts=hand.label,LibraryCount=library.label,Hand=hand.root,Library=library.root,Status=status,Graveyard=graveyard,Exile=exile,Target=target};
+        _seats[seat]=new SeatPanel{Commander=commander,Root=panel,Button=button,Background=panel.GetComponent<Image>(),Accent=accent,Portrait=portrait,Title=title,Life=life,Counts=hand.label,LibraryCount=library.label,Hand=hand.root,Library=library.root,Status=status,Graveyard=graveyard,Exile=exile,Target=target};
         ArrangeSeat(_seats[seat],336);
     }
     private (RectTransform root,TMP_Text label) ZoneReadout(Transform parent,string name,string? sprite)
@@ -521,7 +526,7 @@ internal sealed class NativeCommanderPodView : MonoBehaviour
             ui.Button.interactable=inputAllowed && alive && (Rail || !selectingAcross || selectable);
             ui.Target.root.gameObject.SetActive(Rail && selectable);ui.Target.button.interactable=inputAllowed && selectable;ui.Target.label.text=declaringAttacks?"Attack":"Target";
             ui.Status.rectTransform.sizeDelta=new Vector2(ui.Root.sizeDelta.x-96-(Rail && selectable?82:0),22);
-            ui.Status.text=!alive?"Eliminated":selectable?(declaringAttacks?"Choose defender":"Legal target"):seat==active?"Taking a turn":seat==priority?"Has priority":_focusedSeat==seat?"Watching":"";
+            ui.Status.text=!alive?"Eliminated":selectable?(declaringAttacks?"Choose defender":"Legal target"):seat==active?(seat==1?"Your turn":"Taking a turn"):seat==priority?"Has priority":ui.Commander;
             var incoming = attacks.Where(c => c.AttackTargetId == seat).ToArray(); var outgoing = attacks.Where(c => c.Controller.InstanceId == seat).ToArray();
             if (alive && !selectable && incoming.Length > 0) ui.Status.text = incoming.Length + " attacker" + (incoming.Length == 1 ? "" : "s") + " from " + string.Join(", ", incoming.Select(c => PlayerLabel(c.Controller.InstanceId)).Distinct());
             else if (alive && !selectable && outgoing.Length > 0)
@@ -529,8 +534,8 @@ internal sealed class NativeCommanderPodView : MonoBehaviour
                 var targets = outgoing.Select(c => HasSeat(c.AttackTargetId) ? PlayerLabel(c.AttackTargetId) : "a planeswalker").Distinct().ToArray();
                 ui.Status.text = "Attacking " + (targets.Length == 1 ? targets[0] : "multiple defenders");
             }
-            ui.Status.color=selectable || seat==priority?Aqua:seat==active?Gold:new Color(.68f,.69f,.68f);ui.Accent.color=selectable?Aqua:seat==active?Gold:_focusedSeat==seat?new Color(.78f,.67f,.46f,.7f):new Color(.50f,.48f,.42f,.18f);
-            ui.Background.color=selectable?new Color(.03f,.09f,.10f,.9f):_focusedSeat==seat?new Color(.10f,.075f,.035f,.88f):new Color(.015f,.018f,.024f,.82f);
+            ui.Status.color=selectable || seat==priority?Aqua:seat==active?Gold:new Color(.80f,.81f,.82f);ui.Accent.color=selectable?Aqua:seat==active?Gold:_focusedSeat==seat?new Color(.78f,.67f,.46f,.7f):new Color(.50f,.48f,.42f,.18f);
+            ui.Background.color=selectable?new Color(.035f,.15f,.17f,.95f):_focusedSeat==seat?new Color(.16f,.11f,.04f,.93f):new Color(.019f,.025f,.034f,.86f);
             if (_lanes.TryGetValue(seat, out var lane)) { lane.enabled = Overview && alive && selectable; var color = selectable ? Aqua : seat == active ? Gold : SeatColor(seat); color.a = seat == active || selectable ? .38f : .18f; lane.startColor = lane.endColor = color; }
         }
         string phase = state.CurrentPhase.ToString(); phase = phase == "Main1" ? "First main" : phase == "Main2" ? "Second main" : phase;
@@ -547,5 +552,5 @@ internal sealed class NativeCommanderPodView : MonoBehaviour
         if (_hud != null) UnityEngine.Object.Destroy(_hud); foreach (var lane in _lanes.Values) if (lane != null) UnityEngine.Object.Destroy(lane.gameObject); if (_laneMaterial != null) UnityEngine.Object.Destroy(_laneMaterial);
     }
     private sealed class ZonePose { internal uint Seat; internal Vector3 Source, Delta; }
-    private sealed class SeatPanel { internal RectTransform Root = null!; internal Button Button = null!; internal Image Background = null!, Accent = null!, Portrait = null!; internal RectTransform Hand=null!, Library=null!; internal TMP_Text Title = null!, Life = null!, Counts = null!, LibraryCount=null!, Status = null!; internal (RectTransform root, Button button, TMP_Text label) Graveyard, Exile, Target; }
+    private sealed class SeatPanel { internal string Commander=""; internal RectTransform Root = null!; internal Button Button = null!; internal Image Background = null!, Accent = null!, Portrait = null!; internal RectTransform Hand=null!, Library=null!; internal TMP_Text Title = null!, Life = null!, Counts = null!, LibraryCount=null!, Status = null!; internal (RectTransform root, Button button, TMP_Text label) Graveyard, Exile, Target; }
 }

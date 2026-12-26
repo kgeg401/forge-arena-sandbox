@@ -26,11 +26,30 @@ internal sealed class ForgeLandBridge
     private long _networkRevision;
     private bool _networkAwaitPresentation;
     internal bool NetworkMatch=>(bool?)_state["networkMatch"]==true;
-    internal bool CanSuspend => !NetworkMatch && !GameOver && _pending==null
-        && !_fastStack && !_loops.Running && string.IsNullOrEmpty((string?)_state["fidelityGap"])
-        && (Decision==null
-            ? (bool?)_state["canPass"]==true && (int?)_state["prioritySeat"]==1
-            : DecisionKind=="mulligan" && (int?)Decision["seat"]==1);
+    internal (bool eligible,string? pendingLand) Suspension
+    {
+        get
+        {
+            if(NetworkMatch || GameOver || _fastStack || _loops.Running || !string.IsNullOrEmpty((string?)_state["fidelityGap"]))
+                return (false,null);
+            if(_pending!=null)return _pendingOp=="play_land" && Decision==null ? (true,_pending) : (false,null);
+            bool settled=Decision==null
+                ? (bool?)_state["canPass"]==true && (int?)_state["prioritySeat"]==1
+                : (int?)Decision["seat"]==1 && (DecisionKind=="mulligan" || IsLandEntry(Decision));
+            return (settled,null);
+        }
+    }
+    // A rendered, unanswered entry prompt remains in Forge. Only allow the
+    // local coordinator to resume it when the same card is still in hand.
+    private bool IsLandEntry(JObject decision)
+    {
+        if((string?)decision["kind"]!="choice" || decision["choice"] is not JObject choice ||
+            (string?)choice["type"]!="confirm" || (string?)choice["context"]!="life-payment" ||
+            choice["landEntryPayment"]?.Type!=JTokenType.Boolean || !(bool)choice["landEntryPayment"]! ||
+            choice["sourceForgeId"]?.Type!=JTokenType.Integer || _state["hand"] is not JArray hand)return false;
+        return hand.Any(c=>JToken.DeepEquals(c["forgeId"],choice["sourceForgeId"]) && (int?)c["owner"]==1 &&
+            (string?)c["name"]!=null && (string?)c["name"]==(string?)choice["landName"]);
+    }
     private bool NetworkWaiting=>NetworkMatch && (int?)_state["inputSeat"]!=1;
     private readonly AsyncJsonRead _responseFile=new AsyncJsonRead(path=>JObject.Parse(ReadShared(path)));
     private readonly LocalGreConnection _connection;
@@ -84,6 +103,8 @@ internal sealed class ForgeLandBridge
     private readonly Func<bool> _autoOrderTriggers;
     private readonly Func<bool> _autoChooseReplacementEffects;
     private bool _automaticSuspended;
+    private ClientToGREMessage? _submittedMana;
+    private bool _manualMana;
     private bool _quietAdvance;
     private bool _fastStack;
     internal bool FastStackResolving=>_fastStack;
@@ -101,6 +122,7 @@ internal sealed class ForgeLandBridge
     internal long ReadRetries=>_responseFile.Retries+_decisionFile.Retries+_networkFile.Retries;
     private void BeginRulesWait(){_pendingStarted=_seconds();_slowRequestReported=false;}
     public string? Gap { get; private set; }
+    private int? _unpaidX;
     internal string? PendingResearchRequestId => _pending;
     internal int ResearchInstanceId(int forgeId)=>_ids[forgeId];
     internal bool CanHighlightCast(Wotc.Mtgo.Gre.External.Messaging.Action action)
@@ -124,6 +146,7 @@ internal sealed class ForgeLandBridge
         ["session"]=_session,["pod"]=IsCommanderPod,["localLost"]=PlayerLost(1),["gameOver"]=GameOver,
         ["stage"]=(string?)_state["stage"],["decisionPending"]=Decision!=null,["requestPending"]=_pending!=null,
         ["unavailableActions"]=_state["unavailableActions"]?.DeepClone()??new JArray(),["bridgeFailure"]=Gap,
+        ["unpaidX"]=_unpaidX,["paymentState"]=_stateId,
         ["recoverableFailure"]=Gap?.StartsWith("Forge rejected action:",StringComparison.Ordinal)==true};
     public string Phase => (string)_state["phase"]!;
     public int Turn => (int)_state["turn"]!;
@@ -137,6 +160,14 @@ internal sealed class ForgeLandBridge
     public string? DecisionKind => (string?)Decision?["kind"];
     public IReadOnlyList<Wizards.Mtga.FrontDoorModels.ClientCommanderInfo> Commanders(int seat) => VisibleCards(_state).Where(c=>(bool?)c["commander"]==true && (int)c["owner"]! == seat)
         .Select(c=>new Wizards.Mtga.FrontDoorModels.ClientCommanderInfo{GrpId=(uint)Identity((string)c["name"]!).Grp,StyleCode=""}).ToList();
+
+    // Commanders are public even while their owner's hand is hidden.
+    internal string PodCommander(uint seat)
+    {
+        var player=(_state["players"] as JArray)?.FirstOrDefault(p=>(uint?)p["seat"]==seat);
+        if(!IsCommanderPod || player?["commanders"] is not JArray commanders)return "";
+        return string.Join(" / ",commanders.Select(c=>(string?)c["name"]).Where(n=>!string.IsNullOrEmpty(n)));
+    }
 
     public string PodDetails()
     {
@@ -207,6 +238,61 @@ internal sealed class ForgeLandBridge
         return new JObject{["type"]=type,["systemSeatIds"]=new JArray(1),["msgId"]=++_messageId,["gameStateId"]=_stateId,[key]=payload};
     }
 
+    internal (string Heading,string Cost)? PaidManaHint(int native,int group,int ability)
+    {
+        if(Decision!=null || GameOver || NetworkWaiting || _pending!=null || _state["legalManaOffers"] is not JArray offers)return null;
+        foreach(var offer in offers)
+        {
+            if(offer["tapLifeCost"]==null || (int?)offer["abilityId"]!=ability || (int?)offer["forgeId"] is not int source ||
+               !_ids.TryGetValue(source,out int id) || id!=native || !_cardObjects.TryGetValue(source,out var card) ||
+               (int?)card.Object["grpId"]!=group)continue;
+            return ChoiceCaption.PaidTapHint(offer);
+        }
+        return null;
+    }
+
+    internal (string Heading,string Detail)? PodOpeningFor(GREToClientMessage message)
+    {
+        if(!IsCommanderPod || GameOver || message.MulliganReq==null || message.GameStateId!=_stateId ||
+           message.MsgId!=_requestId || _requestId==0 || _pending!=null || DecisionKind!="mulligan" ||
+           (int?)Decision?["seat"]!=1 || (int?)_state["startingSeat"] is not int starter ||
+           starter<1 || starter>PlayerCount)return null;
+        return ChoiceCaption.PodOpening(PlayerCount,starter,PlayerName(starter),HandCount,(int)Decision["count"]!,
+            (int)Decision["mulligans"]!,(int?)_state["freeMulliganCount"]??0);
+    }
+    internal ChoiceCaption? CaptionFor(GREToClientMessage message)
+    {
+        if(message.GameStateId!=_stateId || message.MsgId!=_requestId || _requestId==0 || DecisionKind!="choice" ||
+           Decision?["choice"] is not JObject spec || (int?)Decision["seat"]!=1 ||
+           GameOver || NetworkWaiting || _pending!=null)return null;
+        if(message.SelectNReq?.Prompt?.PromptId==14426)return ChoiceCaption.TapSelection(spec);
+        if(message.OptionalActionMessage==null || (string?)spec["type"]!="confirm")return null;
+        string? sourceName=null;
+        int group=0;
+        if(spec["sourceForgeId"]?.Type==JTokenType.Integer)
+        {
+            int id=(int)spec["sourceForgeId"]!;
+            if(!_ids.TryGetValue(id,out int native) || native!=message.OptionalActionMessage.SourceId)return null;
+            if(_cardObjects.TryGetValue(id,out var card))
+            {
+                sourceName=(string?)card.Source["name"];
+                group=(int?)card.Object["grpId"] ?? 0;
+            }
+            // A chosen land may still be in its library until its replacement
+            // finishes. Only show the chooser's explicit, catalogued payment
+            // source. Never enumerate the hidden zone or unmask a card object.
+            else if(spec["landEntryPayment"]?.Type==JTokenType.Boolean && (bool)spec["landEntryPayment"]! &&
+                    spec["landName"]?.Type==JTokenType.String && spec["sourceGrpId"]?.Type==JTokenType.Integer &&
+                    _cardManifest[(string)spec["landName"]!] is JObject land && (int?)land["grpId"]==(int)spec["sourceGrpId"]! &&
+                    land["types"] is JArray types && types.Any(t=>(string?)t=="Land"))
+            {
+                sourceName=(string)spec["landName"]!;
+                group=(int)land["grpId"]!;
+            }
+        }
+        return ChoiceCaption.Describe(spec,sourceName,group,PlayerLife(_state,1));
+    }
+
     private JObject? Decision => _state["decision"] as JObject;
     public int PlayerCount=>(int?)_state["playerCount"]??2;
     public bool IsCommanderPod=>(bool?)_state["pod"]==true;
@@ -248,6 +334,10 @@ internal sealed class ForgeLandBridge
     }
     private bool BasicLand(string name)=>((JArray)Definition(name)["types"]!).Any(t=>(string)t! =="Land");
     private string Color(string name)=>(string)Definition(name)["color"]!;
+    private static JArray ManaSelection(int source,int ability,string color)=>new JArray(
+        new JObject{["instanceId"]=source,["abilityGrpId"]=ability,
+            ["options"]=new JArray(new JObject{["mana"]=new JArray(new JObject{["color"]="ManaColor_"+color,["count"]=1})})});
+
     private string ManaColor(string name)=>(string?)Definition(name)["manaColor"]??throw new NotSupportedException("No source-bound mana production for "+name);
     private int StackAbilityId(JToken card)=>(int?)card["abilityId"] is int id && id!=0?id:Identity(PresentationKey(card)).Ability;
     private static string PresentationKey(JToken card)=>(string?)card["presentationKey"] ?? (string)card["name"]!;
@@ -284,17 +374,50 @@ internal sealed class ForgeLandBridge
     // Owned Prompts1010/Loc244217 is exactly "Target a creature." These eight
     // pump definitions were independently qualified as one unrestricted creature
     // target. Unknown cards still fail explicitly rather than using this prompt.
-    private int TargetPrompt(string name)
+    private int TargetPrompt(string name,int ability,int min,int max,IEnumerable<int> cardTargets)
     {
-        // Generated only from an explicit policy binding checked against the
-        // owned prompt database. Unknown sources still fail, never guess.
+        // Exact creature instructions are validated against the original spell.
+        // A copied, granted, or altered ability may have different target rules.
         if(_cardManifest[name]?["targetPromptId"] is JToken prompt)
         {
-            int id=(int)prompt;if(id<=0)throw new InvalidDataException("Invalid source-bound target prompt for "+name);return id;
+            int id=(int)prompt;
+            if(id<=0)throw new InvalidDataException("Invalid source-bound target prompt for "+name);
+            if(id is 1010 or 1033 or 1051 or 1125 or 1320 or 1777 or 2239 or 2410 or 2529 or 2591 or 5462 or 7046 or 7836 or 11146)
+            {
+                if(min!=1 || max!=1 || ability!=Identity(name).Ability)return 10;
+                var permanents=((JArray)_state["battlefield"]!).Select(c=>(int)c["forgeId"]!).ToHashSet();
+                bool offered=false;
+                foreach(int target in cardTargets)
+                {
+                    if(!permanents.Contains(target))return 10;
+                    offered=true;
+                }
+                if(!offered)return 10;
+            }
+            return id;
         }
         return name switch{"Divine Arrow"=>1008,"Unsummon" or "Aegis of the Heavens" or "Antagonize" or "Dark Remedy" or "Feral Ferocity" or "Giant Growth" or "Infuriate" or "Show of Valor" or "Titanic Growth"=>1010,"Essence Scatter"=>1077,"Emry, Lurker of the Loch"=>5287,"Aether Spellbomb"=>1010,"Tormod's Crypt"=>1019,_=>throw new NotSupportedException("Unmapped target prompt for "+name)};
     }
 
+    // An older client or save has no per-part hint. Keep the existing native
+    // source binding unless Forge supplied an exact single-target rule.
+    private static int SingleTargetPrompt(JObject decision,int fallback)
+    {
+        if(fallback!=10 || (int?)decision["minTargets"]!=1 || (int?)decision["maxTargets"]!=1 ||
+           decision["targetRule"]?.Type!=JTokenType.String || decision["options"] is not JArray options || options.Count==0)return fallback;
+        string? kind=(string?)options[0]!["targetKind"];
+        if(!options.All(o=>(string?)o["targetKind"]==kind))return fallback;
+        return (kind,(string?)decision["targetRule"]) switch
+        {
+            ("player","Player")=>1019,("player","Opponent")=>1038,
+            ("spell","Card")=>1022,("spell","Creature")=>1077,("spell","Card.nonCreature")=>1025,
+            ("card","Creature")=>1010,("card","Creature.YouCtrl")=>152,
+            ("card","Creature.OppCtrl")=>1014,("card","Creature.YouDontCtrl")=>1112,
+            ("card","Permanent")=>1006,("card","Permanent.nonLand")=>1061,
+            ("card","Artifact")=>1023,("card","Enchantment")=>1126,("card","Land")=>1047,
+            _=>fallback
+        };
+    }
     private JObject CardObject(JToken card)
     {
         if((string?)card["objectKind"]=="emblem"){
@@ -398,16 +521,27 @@ internal sealed class ForgeLandBridge
             { ["actionType"]="ActionType_Play",["grpId"]=Identity(PresentationKey(card)).Grp,["instanceId"]=Id(card),["facetId"]=Id(card),["shouldStop"]=true });
         var legalMana=((JArray)_state["legalMana"]!).Select(v=>(int)v).ToHashSet();
         if(_state["legalManaOffers"] is JArray manaOffers){
-            foreach(var offer in manaOffers){
-                var card=((JArray)_state["battlefield"]!).Single(c=>(int)c["forgeId"]! == (int)offer["forgeId"]!);int ability=(int)offer["abilityId"]!;
-                offers.Add(new JObject{["actionType"]="ActionType_Activate_Mana",["grpId"]=Identity(PresentationKey(card)).Grp,["instanceId"]=Id(card),["facetId"]=Id(card),["abilityGrpId"]=ability,["uniqueAbilityId"]=UniqueAbility(card,ability),["isBatchable"]=false});
+            // Several offers can belong to the same land. Resolve each source once
+            // per frame and let the existing picker render known one-mana options.
+            if(manaOffers.Count>0)
+            {
+                var permanents=((JArray)_state["battlefield"]!).ToDictionary(c=>(int)c["forgeId"]!);
+                foreach(var offer in manaOffers)
+                {
+                    var card=permanents[(int)offer["forgeId"]!];
+                    int ability=(int)offer["abilityId"]!,id=Id(card);
+                    var action=new JObject{["actionType"]="ActionType_Activate_Mana",["grpId"]=Identity(PresentationKey(card)).Grp,
+                        ["instanceId"]=id,["facetId"]=id,["abilityGrpId"]=ability,["uniqueAbilityId"]=UniqueAbility(card,ability),["isBatchable"]=false};
+                    string? color=ChoiceCaption.SingleManaColor(offer["manaOfferMask"]);
+                    if(color!=null)action["manaSelections"]=ManaSelection(id,ability,color);
+                    offers.Add(action);
+                }
             }
         }else foreach(var card in (JArray)_state["battlefield"]!)
             if(legalMana.Contains((int)card["forgeId"]!))offers.Add(new JObject
             { ["actionType"]="ActionType_Activate_Mana",["grpId"]=Identity(PresentationKey(card)).Grp,["instanceId"]=Id(card),["facetId"]=Id(card),
               ["abilityGrpId"]=Identity(PresentationKey(card)).Ability,["uniqueAbilityId"]=50000+(int)card["forgeId"]!,["isBatchable"]=false,
-              ["manaSelections"]=new JArray(new JObject{["instanceId"]=Id(card),["abilityGrpId"]=Identity(PresentationKey(card)).Ability,
-                  ["options"]=new JArray(new JObject{["mana"]=new JArray(new JObject{["color"]="ManaColor_"+ManaColor((string)card["name"]!),["count"]=1})})}) });
+              ["manaSelections"]=ManaSelection(Id(card),Identity(PresentationKey(card)).Ability,ManaColor((string)card["name"]!)) });
         var legalCasts=((JArray)_state["legalCasts"]!).Select(v=>(int)v).ToHashSet();
         foreach(var card in VisibleCards(_state))
             if(legalCasts.Contains((int)card["forgeId"]!))
@@ -457,7 +591,14 @@ internal sealed class ForgeLandBridge
             {
                 string color=ManaColorName((int)m["color"]!);
                 string key=(string?)m["sourcePresentationKey"] ?? PresentationKey(VisibleCards(_state).Single(c=>(int)c["forgeId"]! == (int)m["sourceForgeId"]!));
-                mana.Add(new JObject{["manaId"]=(int)m["id"]!,["color"]="ManaColor_"+color,["srcInstanceId"]=_ids[(int)m["sourceForgeId"]!],["abilityGrpId"]=Identity(key).Ability,["count"]=(int?)m["count"] ?? 1});
+                // A land's first printed ability can be its entry replacement,
+                // or a different mana ability. Old saved states lack this field.
+                int ability=Identity(key).Ability;
+                if(m["sourceAbilityId"] is JToken origin){
+                    if(origin.Type!=JTokenType.Integer || (long)origin<=0 || (long)origin>int.MaxValue)throw new InvalidDataException("Invalid Forge mana source ability.");
+                    ability=(int)origin;
+                }
+                mana.Add(new JObject{["manaId"]=(int)m["id"]!,["color"]="ManaColor_"+color,["srcInstanceId"]=_ids[(int)m["sourceForgeId"]!],["abilityGrpId"]=ability,["count"]=(int?)m["count"] ?? 1});
             }
             player["manaPool"]=mana;
         }
@@ -494,14 +635,17 @@ internal sealed class ForgeLandBridge
         {
             var targets=(JArray?)card["targetForgeIds"] ?? new JArray();var seats=(JArray?)card["targetSeats"] ?? new JArray();if(targets.Count+seats.Count==0)continue;
             var identity=Identity(PresentationKey(card));
-            result.Add(new JObject{["id"]=900000+(int)card["forgeId"]!,["affectorId"]=Id(card),["affectedIds"]=new JArray(targets.Select(id=>_ids[(int)id]).Concat(seats.Select(s=>(int)s))),["type"]=new JArray("AnnotationType_TargetSpec"),["details"]=new JArray(Detail("abilityGrpId",(int?)card["abilityId"] is int ability && ability!=0?ability:identity.Ability),Detail("index",1),Detail("promptId",TargetPrompt(PresentationKey(card))))});
+            int sourceAbility=(int?)card["abilityId"] is int ability && ability!=0?ability:identity.Ability;
+            int count=targets.Count+seats.Count;
+            int prompt=TargetPrompt(PresentationKey(card),sourceAbility,count,count,targets.Select(t=>(int)t));
+            result.Add(new JObject{["id"]=900000+(int)card["forgeId"]!,["affectorId"]=Id(card),["affectedIds"]=new JArray(targets.Select(id=>_ids[(int)id]).Concat(seats.Select(s=>(int)s))),["type"]=new JArray("AnnotationType_TargetSpec"),["details"]=new JArray(Detail("abilityGrpId",sourceAbility),Detail("index",1),Detail("promptId",prompt))});
         }
         return result;
     }
 
     private JObject ActionRequest()
     {
-        JObject message;
+        JObject message;int targetPrompt=10;
         if(Decision==null)message=Envelope("GREMessageType_ActionsAvailableReq",new JObject{["actions"]=Offers()},"actionsAvailableReq");
         else if(DecisionKind=="choice")
         {
@@ -537,8 +681,10 @@ internal sealed class ForgeLandBridge
             string sourceName=PresentationKey(Cards(_state).Single(c=>(int)c["forgeId"]! == source));
             int ability=(int?)Decision["sourceAbilityId"] is int nativeAbility && nativeAbility!=0?nativeAbility:Identity(sourceName).Ability;
             var selected=((JArray)Decision["assignments"]!).Select(a=>(int)a["forgeId"]!).ToHashSet();
+            targetPrompt=SingleTargetPrompt(Decision,TargetPrompt(sourceName,ability,(int)Decision["minTargets"]!,(int)Decision["maxTargets"]!,
+                ((JArray)Decision["options"]!).Select(o=>(string?)o["targetKind"]=="card"?(int)o["forgeId"]!:-1)));
             var selection=new JObject{["targetIdx"]=1,["minTargets"]=(int)Decision["minTargets"]!,["maxTargets"]=(int)Decision["maxTargets"]!,["selectedTargets"]=selected.Count,["targetingAbilityGrpId"]=ability,["targetingPlayer"]=1,
-                ["prompt"]=new JObject{["promptId"]=TargetPrompt(sourceName)},
+                ["prompt"]=new JObject{["promptId"]=targetPrompt},
                 ["targets"]=new JArray(((JArray)Decision["options"]!).Select(o=>new JObject{["targetInstanceId"]=TargetId(o),["legalAction"]=selected.Contains((int)o["forgeId"]!)?"SelectAction_Unselect":"SelectAction_Select",["highlight"]="HighlightType_Hot"}))};
             message=Envelope("GREMessageType_SelectTargetsReq",new JObject{["targets"]=new JArray(selection),["sourceId"]=_ids[source],["abilityGrpId"]=ability},"selectTargetsReq");
             message["allowCancel"]=(bool?)Decision["canCancel"] == false ? "AllowCancel_No" : "AllowCancel_Abort";
@@ -593,8 +739,12 @@ internal sealed class ForgeLandBridge
             if(kind=="attackers")message=Envelope("GREMessageType_DeclareAttackersReq",new JObject{["attackers"]=values,["qualifiedAttackers"]=values.DeepClone(),["canSubmitAttackers"]=true},"declareAttackersReq");
             else message=Envelope("GREMessageType_DeclareBlockersReq",new JObject{["blockers"]=values},"declareBlockersReq");
         }
-        message["prompt"]=new JObject{["promptId"]=Decision==null?2:(string)Decision["kind"]! == "assign_damage"?8:(string)Decision["kind"]! == "targets"?10:(string)Decision["kind"]! == "starting_player"?32:(string)Decision["kind"]! == "mulligan"?34:(string)Decision["kind"]! == "mulligan_bottom"?40:(string)Decision["kind"]! == "discard"?14:(string)Decision["kind"]! == "attackers"?6:7};
-        if(Decision!=null && (string)Decision["kind"]! == "mulligan")message["prompt"]!["parameters"]=new JArray(new JObject{["parameterName"]="NumberOfCards",["type"]="ParameterType_Number",["numberValue"]=7});
+        message["prompt"]=new JObject{["promptId"]=Decision==null?2:(string)Decision["kind"]! == "assign_damage"?8:(string)Decision["kind"]! == "targets"?targetPrompt:(string)Decision["kind"]! == "starting_player"?32:(string)Decision["kind"]! == "mulligan"?34:(string)Decision["kind"]! == "mulligan_bottom"?40:(string)Decision["kind"]! == "discard"?14:(string)Decision["kind"]! == "attackers"?6:7};
+        if(DecisionKind=="mulligan")
+        {
+            int next=ChoiceCaption.NextMulliganSize(HandCount,(int)Decision!["count"]!,(int)Decision["mulligans"]!,(int?)_state["freeMulliganCount"] ?? 0);
+            message["prompt"]!["parameters"]=new JArray(new JObject{["parameterName"]="NumberOfCards",["type"]="ParameterType_Number",["numberValue"]=next});
+        }
         if(Decision!=null && (string)Decision["kind"]! == "discard")message["prompt"]!["parameters"]=new JArray(new JObject{["parameterName"]="NumberOfCards",["type"]="ParameterType_Number",["numberValue"]=(int)Decision["count"]!});
         if(DecisionKind=="assign_damage")message.Remove("prompt"); // Native capture uses the assigner's own CardId prompt.
         if(DecisionKind=="legend_rule")message["prompt"]=new JObject{["promptId"]=72};
@@ -633,6 +783,16 @@ internal sealed class ForgeLandBridge
     private void Handle(ClientToGREMessage command)
     {
         if(command.Type==ClientMessageType.Uimessage)return;
+        // Two clicks before dequeue can append the same non-batchable tap twice
+        // to one native response. Keep mixed or different actions fail-closed.
+        if(command.Type==ClientMessageType.PerformActionResp && command.PerformActionResp?.Actions is {Count:2} taps
+            && taps[0].ActionType==ActionType.ActivateMana && !taps[0].IsBatchable && taps[0].Equals(taps[1])){
+            command=command.Clone();
+            command.PerformActionResp.Actions.RemoveAt(1);
+        }
+        // Ignore only a second delivery of the entire committed mana response.
+        // Protobuf equality includes state, request, source, ability and choices.
+        if(_submittedMana!=null && _submittedMana.Equals(command))return;
         File.AppendAllText(_wire,new JObject{["direction"]="outgoing",["session"]=_session,["utc"]=DateTime.UtcNow,["message"]=JObject.Parse(command.ToString())}.ToString(Formatting.None)+Environment.NewLine);
         if(command.Type==ClientMessageType.SetSettingsReq)
         {
@@ -648,7 +808,10 @@ internal sealed class ForgeLandBridge
             return;
         }
         bool conceding=command.Type==ClientMessageType.ConcedeReq;
-        bool cancelling=command.Type==ClientMessageType.CancelActionReq && (DecisionKind=="targets" || DecisionKind=="assign_damage" && (string?)Decision?["policy"]=="divided-spell");
+        // NumericInputRequest.Cancel emits the current state ID and no RespId.
+        bool cancelX=command.Type==ClientMessageType.CancelActionReq && command.RespId==0 && command.CancelActionReq!=null &&
+            DecisionKind=="choice" && Decision?["choice"] is JObject spec && SharedChoiceProtocol.CanCancelX(spec);
+        bool cancelling=cancelX || command.Type==ClientMessageType.CancelActionReq && (DecisionKind=="targets" || DecisionKind=="assign_damage" && (string?)Decision?["policy"]=="divided-spell");
         if(conceding && GameOver)return;
         if(!conceding && (_pending!=null || command.GameStateId!=_stateId || (!cancelling && command.RespId!=_requestId)))
             throw new InvalidOperationException("Rejected pending/stale native response.");
@@ -660,7 +823,9 @@ internal sealed class ForgeLandBridge
             string kind=(string)Decision["kind"]!;fields["decisionToken"]=Decision["token"]!.DeepClone();var assignments=new JArray();
             if(kind=="choice")
             {
-                _pendingOp="submit_choice";assignments=SharedChoiceProtocol.Response(Decision,id=>_ids[id],command,_stateId,_requestId,PlayerCount);
+                _pendingOp="submit_choice";
+                if(cancelX)assignments.Add(new JObject{["cancelX"]=true});
+                else assignments=SharedChoiceProtocol.Response(Decision,id=>_ids[id],command,_stateId,_requestId,PlayerCount);
             }
             else if(kind=="commander_return" && command.Type==ClientMessageType.OptionalActionResp)
             {
@@ -742,7 +907,7 @@ internal sealed class ForgeLandBridge
         }
         else
         {
-            if(command.Type!=ClientMessageType.PerformActionResp || command.PerformActionResp.Actions.Count!=1)throw new NotSupportedException("Unsupported native command: "+command.Type);
+            if(command.Type!=ClientMessageType.PerformActionResp || command.PerformActionResp?.Actions.Count!=1)throw new NotSupportedException("Unsupported native command: "+command.Type);
             var action=command.PerformActionResp.Actions[0];nativeId=(int)action.InstanceId;
             if(action.ActionType==ActionType.Pass)_pendingOp="pass_priority";
             else
@@ -767,6 +932,10 @@ internal sealed class ForgeLandBridge
         _loops.Begin(command,_state,_seconds());
         var request=new JObject{["id"]=_pending,["session"]=_session,["op"]=_pendingOp,["seat"]=1,["forgeId"]=_pendingForgeId,["nativeStateId"]=_stateId,["nativeResponseId"]=_requestId,["nativeArenaId"]=nativeId};
         request.Merge(fields);request["autoOrderTriggers"]=_autoOrderTriggers();request["autoChooseReplacementEffects"]=_autoChooseReplacementEffects();var path=Path.Combine(_ipc,"requests",_pending+".json");File.WriteAllText(path+".tmp",request.ToString());File.Move(path+".tmp",path);
+        if(_pendingOp=="activate_mana"){
+            _submittedMana=command.Clone();
+            _manualMana=!_loops.Running;
+        }else if(_pendingOp!="submit_choice")_manualMana=false;
         _responseFile.Begin(Path.Combine(_ipc,"responses",_pending+".json"));
         _log("Sent native "+_pendingOp+" choice to Forge: "+_pendingForgeId);
     }
@@ -879,6 +1048,13 @@ internal sealed class ForgeLandBridge
             // declined or becomes unpayable. Retire its chooser using Forge's
             // authoritative result, not the stale pre-payment decision.
             AdoptState((JObject)response["state"]!);
+            if(Gap!=null){_log(Gap);return;}
+            if(ChoiceCaption.UnpaidX(response) is int unpaid)
+            {
+                _unpaidX=unpaid;
+                _log("Payment declined for X = "+unpaid+". Keeping manual priority.");
+                return;
+            }
             Gap="Forge rejected action: "+response["reason"];_log(Gap);return;
         }
         AdoptState((JObject)response["state"]!);
@@ -892,7 +1068,9 @@ internal sealed class ForgeLandBridge
             _networkRevision=(long)nextState["networkRevision"]!;_networkAwaitPresentation=true;
         }
         _combatPriorityRefresh=false;
+        _unpaidX=null;
         int previousMana=ManaTotal;var prior=_state;var oldIds=new Dictionary<int,int>(_ids);long previousEventId=_lastEventId;_state=nextState;
+        if(NetworkWaiting)_manualMana=false;
         if(NativePhaseStops.LeavePhase(_settings,(string)prior["phase"]!,(int)prior["activeSeat"]!,(int)prior["turn"]!,Phase,ActiveSeat,Turn))
             Queue(new GREToClientMessage{Type=GREMessageType.SetSettingsResp,MsgId=++_messageId,SystemSeatIds={1},SetSettingsResp=new SetSettingsResp{Settings=_settings.Clone()}});
         Gap=(string?)_state["fidelityGap"];if(string.IsNullOrEmpty(Gap))Gap=null;
@@ -1089,6 +1267,7 @@ internal sealed class ForgeLandBridge
         // There is no native user request to retire for this state. Like the
         // captured Arena server, Forge advances an empty priority window without
         // briefly opening a Pass/Next workflow for every rules sub-step.
+        _manualMana=false;
         _quietAdvance=false;_pendingOp=operation;_pendingForgeId=0;
         _pending="rules_"+Guid.NewGuid().ToString("N");BeginRulesWait();
         if(operation=="pass_priority")_loops.RecordQuietPass(_state,_seconds());
@@ -1133,19 +1312,26 @@ internal sealed class ForgeLandBridge
         var mode=_settings.TurnAutoPassOption();
         if(mode is AutoPassOption.Turn or AutoPassOption.UnlessOpponentAction)return true;
         if(mode!=AutoPassOption.ResolveMyStackEffects && mode!=AutoPassOption.None)return false;
-        bool noActions=((JArray)_state["legalLands"]!).Count==0 && ((JArray)_state["legalCasts"]!).Count==0 && ((JArray)_state["legalActivations"]!).Count==0;
+        // A deliberate tap, including its nested life/color choice, should
+        // allow another tap or a different payment after declining a cost.
+        // Casting and automatic payments never start this hold.
+        bool moreMana=_manualMana && _state["legalMana"] is JArray sources && sources.HasValues;
+        bool noActions=!moreMana && ((JArray)_state["legalLands"]!).Count==0 && ((JArray)_state["legalCasts"]!).Count==0 && ((JArray)_state["legalActivations"]!).Count==0;
         var order=(JArray?)_state["stackOrder"];
-        if(order!=null && order.Count>0)return noActions || _settings.StackAutoPassOption==AutoPassOption.ResolveAll || (mode==AutoPassOption.ResolveMyStackEffects && (int)Cards(_state).Single(c=>(int)c["forgeId"]! == (int)order[0])["controller"]! == 1);
+        if(order!=null && order.Count>0)return noActions || _settings.StackAutoPassOption==AutoPassOption.ResolveAll || (YieldOwnStack(mode) && (int)Cards(_state).Single(c=>(int)c["forgeId"]! == (int)order[0])["controller"]! == 1);
         var stack=(JArray)_state["stack"]!;
-        if(stack.Count>0)return noActions || _settings.StackAutoPassOption==AutoPassOption.ResolveAll || (mode==AutoPassOption.ResolveMyStackEffects && (int)stack.Last!["owner"]! == 1);
+        if(stack.Count>0)return noActions || _settings.StackAutoPassOption==AutoPassOption.ResolveAll || (YieldOwnStack(mode) && (int)stack.Last!["owner"]! == 1);
         return noActions;
     }
+    // A stack-only settings update need not repeat the turn preference.
+    // Keep ordinary priority and fast resolution on the same yield policy.
+    private bool YieldOwnStack(AutoPassOption turn)=>_settings.StackAutoPassOption==AutoPassOption.ResolveMyStackEffects || turn==AutoPassOption.ResolveMyStackEffects;
     private string? ExplicitStackYield()
     {
         var order=(JArray?)_state["stackOrder"];if(order==null || order.Count==0)return null;
         var turn=_settings.TurnAutoPassOption();
         if(_settings.StackAutoPassOption==AutoPassOption.ResolveAll || turn is AutoPassOption.Turn or AutoPassOption.UnlessOpponentAction)return "all";
-        if((_settings.StackAutoPassOption==AutoPassOption.ResolveMyStackEffects || turn==AutoPassOption.ResolveMyStackEffects) && (int?)Cards(_state).FirstOrDefault(c=>(int)c["forgeId"]! == (int)order[0])?["controller"]==1)return "own";
+        if(YieldOwnStack(turn) && (int?)Cards(_state).FirstOrDefault(c=>(int)c["forgeId"]! == (int)order[0])?["controller"]==1)return "own";
         return null;
     }
     private JObject AttackAssignment(int attacker,DamageRecipient? recipient)

@@ -1,5 +1,4 @@
 using System;
-using System.Collections.Generic;
 using System.Globalization;
 using System.Linq;
 using System.Reflection;
@@ -11,7 +10,6 @@ using UnityEngine;
 using UnityEngine.UI;
 using Wotc.Mtga.DuelScene;
 using Wotc.Mtga.DuelScene.Interactions;
-using Wotc.Mtga.Loc;
 
 namespace ForgeArenaSandbox;
 
@@ -51,7 +49,7 @@ internal sealed class NativeLoopSurface
             _cancel.SetModel(new PromptButtonData{ButtonText="DuelScene/ClientPrompt/ClientPrompt_Button_Cancel",Style=ButtonStyle.StyleType.Secondary,ClearsInteractions=false,ButtonCallback=Cancel});
             Place((RectTransform)_cancel.transform,new Vector2(-340,126));
             _launcher=AssetLoader.Instantiate<StyledButton>(payload.SecondaryButtonRef.RelativePath,_hud.transform);_launcher.name="Repeat combo";_launcher.Init(papa.AssetLookupSystem);
-            _launcher.SetModel(new PromptButtonData{ButtonText=new MTGALocalizedString(new RepeatLabel()){Key="Repeat combo"},Style=ButtonStyle.StyleType.Secondary,ClearsInteractions=false,ButtonCallback=Open});
+            _launcher.SetModel(new PromptButtonData{ButtonText=LocalLabel.Text("Repeat combo"),Style=ButtonStyle.StyleType.Secondary,ClearsInteractions=false,ButtonCallback=Open});
             Place((RectTransform)_launcher.transform,new Vector2(-340,126));
             var caption=new GameObject("Repeat count label",typeof(RectTransform),typeof(TextMeshProUGUI));caption.transform.SetParent(_hud.transform,false);Place((RectTransform)caption.transform,new Vector2(-24,354));((RectTransform)caption.transform).sizeDelta=new Vector2(320,35);
             _caption=caption.GetComponent<TextMeshProUGUI>();_caption.font=_submit.GetComponentInChildren<TMP_Text>(true).font;_caption.fontSize=21;_caption.alignment=TextAlignmentOptions.Right;_caption.raycastTarget=false;
@@ -96,15 +94,4 @@ internal sealed class NativeLoopSurface
     }
     internal JObject Snapshot()=>new JObject{["count"]=_count.ToString(CultureInfo.InvariantCulture),["visible"]=_expanded,["collapsed"]=_visibility.Collapsed,["launcherVisible"]=_launcher.gameObject.activeInHierarchy,["repeatEnabled"]=_repeatEnabled,["stopEnabled"]=_stopEnabled,["cancelVisible"]=_cancel.gameObject.activeInHierarchy,["error"]=_error,["nativeSelector"]=_selector.GetType().Name,["cancelStyle"]=_cancel.Style.ToString(),["loop"]=_state()};
     internal void Dispose(){if(_selector!=null){_selector.Submit-=Repeat;_selector.ValueModified-=Modify;}if(_nativeHud!=null)UnityEngine.Object.Destroy(_nativeHud);if(_hud!=null)UnityEngine.Object.Destroy(_hud);}
-    private sealed class RepeatLabel:IClientLocProvider
-    {
-        public string GetLocalizedText(string key,params (string,string)[] args)=>key;
-        public string GetLocalizedTextForLanguage(string key,string language,params (string,string)[] args)=>key;
-        public bool TryGetLocalizedTextForLanguage(string key,string language,(string,string)[] args,out string value){value=key;return true;}
-        public bool DoesContainTranslation(string key)=>key=="Repeat combo";
-        public bool IsDisposed()=>false;
-        public IEnumerable<string> GetKeys()=>new[]{"Repeat combo"};
-        public void OpenConnection(){}
-        public void CloseConnection(){}
-    }
 }

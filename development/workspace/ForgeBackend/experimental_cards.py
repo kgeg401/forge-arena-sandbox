@@ -34,6 +34,54 @@ def load_experimental(path=None):
     return value
 
 
+# A card-level prompt is safe only for a single, unchained spell with a
+# known targeting rule. Forge still computes every legal target at runtime.
+_CREATURE_TARGETS = {
+    1010: 'Creature', 1033: 'Creature.nonBlack', 1051: 'Creature.withFlying',
+    1125: 'Creature.powerGE4', 1320: 'Creature.MonoColor', 1777: 'Creature.powerLE3',
+    2239: 'Creature.toughnessGE4', 2410: 'Creature.withoutFlying',
+    2529: 'Creature.Black', 2591: 'Creature.nonArtifact', 5462: 'Creature.nonMerfolk',
+    7046: 'Creature.nonAngel+nonDemon+nonDevil+nonDragon',
+    7836: 'Creature.cmcGE3', 11146: 'Creature.totalPT_LE5',
+}
+
+
+def spell_target_prompt(prompt, script):
+    """Only promote a verified creature instruction for its exact Forge root."""
+    if prompt not in _CREATURE_TARGETS:
+        return prompt
+    lines = [line.strip() for line in script.splitlines() if line.strip()]
+    roots = [line[2:] for line in lines if line.startswith('A:')]
+    if len(roots) != 1 or any(not line.startswith(('Name:', 'Types:', 'ManaCost:', 'A:', 'AI:', 'Oracle:')) for line in lines):
+        return 10
+    params = {}
+    for part in roots[0].split('|'):
+        key, sep, value = part.strip().partition('$')
+        if not sep or key in params or key not in ('SP', 'ValidTgts', 'SpellDescription', 'TgtPrompt',
+                                                   'Origin', 'Destination', 'NumAtt', 'NumDef', 'IsCurse', 'NumDmg'):
+            return 10
+        params[key] = value.strip()
+    if params.get('SP') not in ('Destroy', 'ChangeZone', 'DealDamage', 'Pump'):
+        return 10
+    if params.get('ValidTgts') != _CREATURE_TARGETS[prompt] or params.get('Origin', 'Battlefield') != 'Battlefield':
+        return 10
+    return prompt
+
+
+def effective_choice_fields(card, fields):
+    """Old overlays explicitly wrote 'Choose targets' over validated prompts."""
+    prompt = card.get('targetPromptId')
+    if prompt not in _CREATURE_TARGETS or fields.get('targetPromptId', 10) != 10:
+        return fields
+    bindings = fields.get('abilityBindings', card.get('abilityBindings', {}))
+    if (card.get('types') not in (['Instant'], ['Sorcery']) or not card.get('abilityId')
+            or card.get('abilityIds') != [card['abilityId']]
+            or any(k in card or k in fields for k in ('modalBinding', 'genericChoiceBinding'))
+            or any(bindings.get(k) for k in ('activated', 'descriptions', 'trigger', 'triggerDescriptions'))):
+        return dict(fields, targetPromptId=10)
+    return dict(fields, targetPromptId=prompt)
+
+
 def apply_human_choices(manifest,overlay):
     """Apply presentation-only bindings to the same pinned experimental runtime.
 
@@ -70,7 +118,9 @@ def apply_human_choices(manifest,overlay):
             raise ValueError('Presentation object lacks its original source card: '+name)
     for key in ('keywordAbilityIds','typeEnumIds','cardNameIds'):
         if not isinstance(overlay.get(key),dict):raise ValueError('Missing owned human choice dictionary: '+key)
-    for name,value in overrides.items():manifest['cards'][name].update(value['fields'])
+    for name,value in overrides.items():
+        card=manifest['cards'][name]
+        card.update(effective_choice_fields(card, value['fields']))
     manifest['cards'].update(objects)
     for key in ('keywordAbilityIds','typeEnumIds','cardNameIds'):manifest[key]=overlay[key]
     manifest['humanChoiceBindingProvenance']=overlay.get('provenance',{})

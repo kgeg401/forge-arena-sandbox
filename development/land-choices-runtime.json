@@ -1,0 +1,34 @@
+{
+  "schema": 1,
+  "scope": "development input hashes only",
+  "arena": {
+    "id": "arena-15161",
+    "arenaBuild": "Client0.1.15161.1351882",
+    "unity": "6000.3.14f1",
+    "databaseName": "Raw_CardDatabase_3b0accd5d93bd1180c08327eb9ad9642.mtga",
+    "databaseSha256": "0dada8b6a44c471de6dbee0ae89f627b51cddc031ab4235da6d1e1197d7befd2",
+    "experimentalFile": "experimental-admission-15161.json",
+    "arenaFiles": {
+      "MTGA_Data/Managed/Core.dll": "86c9343f86de3f69a8d4157363f5490bd84e66ba69a4b7ba97a62ec0380c42cb",
+      "MTGA_Data/Managed/SharedClientCore.dll": "9ebcfc1302dc82fb7e2898ed4a0c6cd990a28c88b862f57d2d041039de9b412f",
+      "MTGA_Data/Managed/Wizards.MDN.GreProtobuf.dll": "2886fadf2b3fd54a3906f8515f5d039e180206e6bc7d1f52e02750bd565c62b2",
+      "MTGA_Data/Managed/Wizards.Arena.TcpConnection.dll": "9cc3f8cce4b18c74cf21a07ea26c54f01800edaed63dfbe45c83318ef323eb56",
+      "MTGA_Data/Managed/Google.Protobuf.dll": "592761c0cea52110c818978c94e33202d942a9a36ef8742b224d08fac5d42f2b",
+      "MTGA_Data/Managed/Wizards.Arena.Client.Logging.dll": "f655ec0b5941afa8080ff4c9279b466ef94686aea14865b529893529cca2592d",
+      "MTGA.exe": "d3095dc15f06d553188315cce51a891d4a0c309d7ba258e632502a2251dde3b5",
+      "UnityPlayer.dll": "bbdf3e73522223ea45c3a54049b716f9da3e632994636734c5d53326aa2c36d0",
+      "MTGA_Data/Downloads/Raw/Raw_CardDatabase_3b0accd5d93bd1180c08327eb9ad9642.mtga": "0dada8b6a44c471de6dbee0ae89f627b51cddc031ab4235da6d1e1197d7befd2"
+    }
+  },
+  "forge": {
+    "label": "Forge 2.0.17-SNAPSHOT (25 December 2026)",
+    "filename": "forge-installer-2.0.17-SNAPSHOT-12.25.tar.bz2",
+    "digest": "cb7c4c4e2922c67946bcdf788e30b8cada1461339ff1ae24c6946252eb657add",
+    "files": {
+      "forge-gui-desktop-2.0.17-SNAPSHOT-jar-with-dependencies.jar": "f4dbae7b8dceeac578e049cf6bfcdef17dae9085450387e910f2630d8ec2bd2e",
+      "res/cardsfolder/cardsfolder.zip": "7d1f6c77a528cda26a19e160d9ac701df47b6213e65ba756b924e7cacd62f635",
+      "res/tokenscripts/w_1_1_rabbit.txt": "4ab0f9d0be3ca8fa60e9ccbf121a8eecfdcbc26468e4a3bcaf5878272ad5b5c8"
+    }
+  },
+  "javaRelease": 17
+}

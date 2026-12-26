@@ -28,7 +28,15 @@ internal static class NativePodLayoutPatches
                 foreach (var method in type.GetMethods(BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.Instance | BindingFlags.DeclaredOnly).Where(m => !m.IsAbstract && m.Name == "GetLayoutEndpoint" && m.ReturnType == typeof(IdealPoint) && m.GetParameters().Length == 1 && m.GetParameters()[0].ParameterType == typeof(CardLayoutData)))
                     harmony.Patch(method, prefix: new HarmonyMethod(typeof(NativePodLayoutPatches), nameof(EnterEndpoint)), postfix: new HarmonyMethod(typeof(NativePodLayoutPatches), nameof(Endpoint)), finalizer: new HarmonyMethod(typeof(NativePodLayoutPatches), nameof(EndpointFailure)));
             harmony.Patch(AccessTools.Method(typeof(PlayerFocusController_Quadrant), "FocusPlayer_Internal"), prefix: new HarmonyMethod(typeof(NativePodLayoutPatches), nameof(KeepCamera)));
-            harmony.Patch(AccessTools.Method(typeof(PlayerFocusController_Quadrant), "OnUpdate"), prefix: new HarmonyMethod(typeof(NativePodLayoutPatches), nameof(KeepCamera)));
+            // Arena 15161 moved the pod camera tick from OnUpdate to Update(float).
+            // Use just the declared tick. Never intercept an unrelated Unity update.
+            var focus=typeof(PlayerFocusController_Quadrant);
+            const BindingFlags tickFlags=BindingFlags.Instance|BindingFlags.DeclaredOnly|BindingFlags.Public|BindingFlags.NonPublic;
+            var tick=focus.GetMethod("Update",tickFlags,null,new[]{typeof(float)},null) ??
+                     focus.GetMethod("OnUpdate",tickFlags);
+            if(tick==null || tick.ReturnType!=typeof(void))
+                throw new MissingMethodException(focus.FullName,"Update(float) or OnUpdate");
+            harmony.Patch(tick, prefix:new HarmonyMethod(typeof(NativePodLayoutPatches),nameof(KeepCamera)));
             harmony.Patch(AccessTools.Method(typeof(BattlefieldCardHolder), "GetCurrentlyHoveredRegion"), prefix: new HarmonyMethod(typeof(NativePodLayoutPatches), nameof(HoverRegion)));
             harmony.Patch(AccessTools.Method(typeof(BattlefieldCardHolder.BattlefieldLayout), "GenerateData"), postfix: new HarmonyMethod(typeof(NativePodLayoutPatches), nameof(RegionDetails)));
             harmony.Patch(AccessTools.Method(typeof(ZoneLayoutMediator), "PositionCardHolder"), postfix: new HarmonyMethod(typeof(NativePodLayoutPatches), nameof(ZoneCreated)));

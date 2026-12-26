@@ -7,6 +7,8 @@ import forge.ai.*;
 import forge.deck.Deck;
 import forge.deck.DeckSection;
 import forge.game.*;
+import forge.game.ability.effects.RollDiceEffect.DieRollResult;
+import forge.game.staticability.StaticAbility;
 import forge.game.card.*;
 import forge.game.player.*;
 import forge.game.phase.PhaseType;
@@ -143,13 +145,14 @@ public final class ForgeLandEngine {
     static final Map<String,JsonObject> MODAL_BINDINGS=new LinkedHashMap<>();
     static final Map<String,JsonObject> GENERIC_CHOICE_BINDINGS=new LinkedHashMap<>();
     static final Map<String,Integer> CARD_NAME_IDS=new LinkedHashMap<>();
+    static final Map<String,Integer> CARD_GROUP_IDS=new LinkedHashMap<>();
     static final Map<String,forge.card.ICardFace> CARD_NAME_FACES=new LinkedHashMap<>();
     static JsonObject TYPE_ENUM_IDS=new JsonObject();
     static boolean arenaBrawl,commanderMode;
     static boolean commanderGame(){return arenaBrawl || commanderMode;}
     static String unsupportedDecision="";
     static void loadAdmission(JsonObject manifest){
-        CARD_NAME_IDS.clear();CARD_NAME_FACES.clear();
+        CARD_NAME_IDS.clear();CARD_NAME_FACES.clear();CARD_GROUP_IDS.clear();
         TYPE_ENUM_IDS=manifest.has("typeEnumIds")?manifest.getAsJsonObject("typeEnumIds").deepCopy():new JsonObject();
         if(manifest.has("cardNameIds"))for(var entry:manifest.getAsJsonObject("cardNameIds").entrySet())CARD_NAME_IDS.put(entry.getKey(),entry.getValue().getAsInt());
         if(!manifest.has("admissionSchema") || manifest.get("admissionSchema").getAsInt()!=1)throw new IllegalArgumentException("Regenerate runtime card admission metadata for this engine");
@@ -167,6 +170,9 @@ public final class ForgeLandEngine {
                     commanders.add(entry.getKey());
                     mapped.add(entry.getKey());
                 }
+            }
+            if(card.has("grpId") && card.get("grpId").isJsonPrimitive() && card.getAsJsonPrimitive("grpId").isNumber()){
+                int group=card.get("grpId").getAsInt();if(group>0)CARD_GROUP_IDS.put(entry.getKey(),group);
             }
             if(card.has("color"))colors.put(entry.getKey(),card.get("color").getAsString());
             Set<String> identity=new LinkedHashSet<>();if(card.has("colorIdentity"))for(var c:card.getAsJsonArray("colorIdentity")){String value=c.getAsString();if(!Set.of("W","U","B","R","G").contains(value))throw new IllegalArgumentException("Unknown color identity symbol");identity.add(value);}identities.put(entry.getKey(),identity);
@@ -504,6 +510,8 @@ public final class ForgeLandEngine {
             int ordinal=0;for(var keyword:change.getKeywords()){
                 String key=keywordLayerKey(card,cell.getRowKey(),cell.getColumnKey(),ordinal++);
                 int source=keyword.getStatic()!=null?keywordPresentationSource(keyword.getStatic().getHostCard()):defaultSource;
+                // Flashback's cast-cost marker is created outside resolution.
+                if(source==0 && keyword.getKeyword()==forge.game.keyword.Keyword.FLASHBACK && card.isInZone(ZoneType.Stack) && card.getCastSA()!=null && card.getCastSA().isFlashback())source=keywordPresentationSource(card);
                 rememberKeywordLayer(key,source);
             }
         }
@@ -668,6 +676,7 @@ public final class ForgeLandEngine {
     // Forge still owns cost adjustment, payment, rollback and stack insertion.
     static <T> List<T> optionChoice(String prompt,List<T> offered,int minimum,int maximum,java.util.function.Function<T,String> label,SpellAbility source){
         JsonObject context=choiceSource(source);context.addProperty("nativePromptId",23);
+        if(!offered.isEmpty() && offered.get(0) instanceof forge.game.spellability.OptionalCostValue)context.addProperty("context","optional-costs");
         Map<T,String> labels=new IdentityHashMap<>();Map<String,Integer> frequencies=new HashMap<>();
         for(T value:offered)frequencies.merge(label.apply(value),1,Integer::sum);
         int ordinal=0;for(T value:offered){String text=label.apply(value);labels.put(value,frequencies.get(text)>1?text+" (option "+(++ordinal)+")":text);}
@@ -675,6 +684,7 @@ public final class ForgeLandEngine {
     }
     static <T> List<T> sourceOrderChoice(String prompt,List<T> offered,java.util.function.Function<T,Card> host,java.util.function.Function<T,String> description){
         JsonObject context=choiceSource(null);context.addProperty("nativePromptId",23);
+        if(!offered.isEmpty() && offered.get(0) instanceof forge.game.replacement.ReplacementEffect)context.addProperty("context","replacement-order");
         return selectChoice("options",prompt,offered,1,1,false,value->{
             JsonObject option=new JsonObject();Card card=host.apply(value);String name=card.getName();
             long sameName=offered.stream().filter(other->host.apply(other).getName().equals(name)).count();
@@ -687,7 +697,10 @@ public final class ForgeLandEngine {
         for(var part:mana.getPayCosts().getCostParts()){
             if(part instanceof forge.game.cost.CostTap)continue;
             if(part instanceof forge.game.cost.CostPartMana p && p.getMana().isZero())continue;
-            if(part instanceof forge.game.cost.CostPayLife && part.getAmount().matches("[0-9]+"))continue;
+            // A positive life payment needs the player's confirmation. Keep
+            // free alternatives eligible for automatic planning. If none pay
+            // the spell, the usual human source picker handles the real cost.
+            if(part instanceof forge.game.cost.CostPayLife && "0".equals(part.getAmount()))continue;
             if(part instanceof forge.game.cost.CostSacrifice && part.payCostFromSource())continue;
             return false;
         }
@@ -722,6 +735,9 @@ public final class ForgeLandEngine {
     static boolean payAutomaticPlan(List<SpellAbility> plan,forge.game.mana.ManaCostBeingPaid cost,SpellAbility source,boolean effect){
         forge.ai.AiCardMemory.clearMemorySet(local,forge.ai.AiCardMemory.MemorySet.PAYS_TAP_COST);
         forge.ai.AiCardMemory.clearMemorySet(local,forge.ai.AiCardMemory.MemorySet.PAYS_SAC_COST);
+        // The daily planner checks already committed sources. Never count the
+        // candidate itself or the still unspent suffix of the proposed plan.
+        List<SpellAbility> paidSoFar=new ArrayList<>();
         for(SpellAbility mana:plan){
             if(local.getManaPool().payManaCostFromPool(cost,source,false,source.getPayingMana()))return true;
             if(!automaticManaCost(mana) || !mana.canPlay())return false;
@@ -729,7 +745,7 @@ public final class ForgeLandEngine {
             shards.sort(Comparator.comparing(shard->shard.isGeneric()));
             SpellAbility selected=null;
             for(var shard:shards){
-                selected=ComputerUtilMana.chooseManaAbility(cost,source,local,shard,new ArrayList<>(List.of(mana)),true);
+                selected=ComputerUtilMana.chooseManaAbility(cost,source,local,shard,new ArrayList<>(List.of(mana)),true,paidSoFar);
                 if(selected!=null)break;
             }
             // Forge still chooses colors, validates/pays source costs and
@@ -739,16 +755,20 @@ public final class ForgeLandEngine {
             if(!payment.payComputerCosts(new forge.ai.AiCostDecision(local,mana,effect,true)))return false;
             game.getStack().addAndUnfreeze(mana);
             local.getManaPool().payManaFromAbility(source,cost,mana);
+            paidSoFar.add(mana);
         }
         return local.getManaPool().payManaCostFromPool(cost,source,false,source.getPayingMana());
     }
     static boolean payHumanMana(forge.game.mana.ManaCostBeingPaid cost,SpellAbility source,boolean effect,forge.game.mana.ManaConversionMatrix conversion){
         if(cost.isPaid())return true;
         int lifeToPay=0;boolean phyrexianPaid=false,declinedLife=false;
-        for(var shard:new ArrayList<>(cost.getUnpaidShards()))if(shard.isPhyrexian() || shard==forge.card.mana.ManaCostShard.BLACK && local.hasKeyword("PayLifeInsteadOf:B")){
+        var symbols=new ArrayList<>(cost.getUnpaidShards());
+        symbols.removeIf(shard->!shard.isPhyrexian() && !(shard==forge.card.mana.ManaCostShard.BLACK && local.hasKeyword("PayLifeInsteadOf:B")));
+        for(int index=0;index<symbols.size();index++){
+            var shard=symbols.get(index);
             boolean phyrexian=shard.isPhyrexian();
             boolean offeredLife=local.canPayLife(lifeToPay+2,effect,source);
-            boolean life=offeredLife && booleanChoice(source,"Pay 2 life instead of "+shard+" for "+source.getHostCard().getName()+"?",phyrexian?"phyrexian-payment":"life-payment",2);
+            boolean life=offeredLife && booleanChoice(source,"Pay 2 life instead of "+shard+" for "+source.getHostCard().getName()+"?",phyrexian?"phyrexian-payment":"life-payment",2,shard.getColorMask(),lifeToPay,index+1,symbols.size());
             declinedLife|=offeredLife && !life;
             if(life){cost.decreaseShard(shard,1);phyrexianPaid|=phyrexian;lifeToPay+=2;}
             else if(phyrexian){cost.decreaseShard(shard,1);cost.increaseShard(forge.card.mana.ManaCostShard.parseNonGeneric(shard.toShortString().replace("/P","").replace("P","")),1);}
@@ -760,6 +780,75 @@ public final class ForgeLandEngine {
         if(phyrexianPaid)source.setSpendPhyrexianMana(true);
         return true;
     }
+    // A wrong fixed-color tap can strand the only source of the last
+    // required color. Ask Forge after applying mana conversions. Leave
+    // mixed costs, conditional sources and nonlands to the full picker.
+    static List<SpellAbility> landPaymentSources(List<SpellAbility> offered,forge.game.mana.ManaCostBeingPaid cost){
+        if(offered.size()<2 || cost.getUnpaidShards().size()!=1)return offered;
+        List<SpellAbility> useful=new ArrayList<>();
+        boolean life=false;
+        for(SpellAbility ability:offered){
+            String produced=ability.getParam("Produced");
+            if(!ability.getHostCard().isLand() || !SIMPLE_MANA_PARAMS.containsAll(ability.getMapParams().keySet())
+                || !ability.getPayCosts().hasTapCost() || printedManaMask(ability,false)==0)return offered;
+            for(var part:ability.getPayCosts().getCostParts()){
+                if(part instanceof forge.game.cost.CostTap)continue;
+                if(!(part instanceof forge.game.cost.CostPayLife))return offered;
+                life=true;
+            }
+            if(cost.isAnyPartPayableWith(forge.card.mana.ManaAtom.fromName(produced),local.getManaPool()))useful.add(ability);
+        }
+        return life && !useful.isEmpty()?useful:offered;
+    }
+    // If the entire choice is *which copy* of a land to tap, put the input
+    // on the actual permanent. Do not collapse two abilities on one source,
+    // different costs/colors, or any action whose output depends on a choice.
+    static List<SpellAbility> chooseManaSource(SpellAbility source,List<SpellAbility> offered){
+        String question="Choose a mana source for "+source.getHostCard().getName();
+        if(offered.size()>1){
+            var lands=new HashSet<Integer>();
+            int sameMana=0,sameLife=-1;
+            String name=offered.get(0).getHostCard().getName();
+            for(var action:offered){
+                Card land=action.getHostCard();
+                if(!land.isLand() || !name.equals(land.getName()) || !land.isInZone(ZoneType.Battlefield) ||
+                    land.getController()!=local || land.isFaceDown() || land.isTapped())break;
+                int life=printedTapLife(action),mana=life>0?printedManaMask(action,false):fixedLandOffer(action);
+                if(Integer.bitCount(mana)!=1 || sameMana!=0 && (mana!=sameMana || life!=sameLife))break;
+                sameMana=mana;sameLife=life;
+                if(!lands.add(land.getId()))break;
+            }
+            if(lands.size()==offered.size()){
+                JsonObject context=choiceSource(source);
+                context.addProperty("context","tap-cost");
+                context.addProperty("sourceManaMask",sameMana);
+                context.addProperty("sourceLifeCost",sameLife);
+                return selectChoice("cards-effect",question,offered,1,1,false,a->{
+                    JsonObject option=new JsonObject();
+                    option.addProperty("forgeId",a.getHostCard().getId());option.addProperty("entityKind","card");
+                    option.addProperty("label",a.getHostCard().getName());option.addProperty("privateToSeat",inputSeat());
+                    option.addProperty("identityVisible",true);return option;
+                },context);
+            }
+        }
+        return optionChoice(question,offered,1,1,a->a.getHostCard().getName()+" #"+a.getHostCard().getId()+": "+a.toString(),source);
+    }
+    static boolean basicFloatingX(forge.game.mana.ManaCostBeingPaid cost,SpellAbility source,List<SpellAbility> offered){
+        Integer x=source.getXManaCostPaid();
+        if(x==null || x<=0 || offered.isEmpty() || local.getManaPool().totalMana()==0 || source.usesTargeting()
+            || !source.getHostCard().isPermanent() || source.getOptionalCosts().iterator().hasNext() || !source.getOptionalKeywords().isEmpty())return false;
+        var printed=source.getHostCard().getOriginalManaCost();
+        if(printed.getGenericCost()!=0 || printed.countX()==0 || cost.getGenericManaAmount()!=(long)x*printed.countX())return false;
+        for(var shard:printed)if(shard!=forge.card.mana.ManaCostShard.X)return false;
+        for(var shard:cost.getDistinctShards())if(!shard.isGeneric())return false;
+        for(Mana m:local.getManaPool())if(m.isRestricted() || m.getSourceCard()==null || !m.getSourceCard().isBasicLand())return false;
+        for(SpellAbility a:offered)if(!a.getHostCard().isBasicLand() || fixedLandOffer(a)==0)return false;
+        for(Card c:game.getCardsIn(List.of(ZoneType.Battlefield,ZoneType.Command))){
+            for(var t:c.getTriggers())if(t.getMode()==forge.game.trigger.TriggerType.TapsForMana || t.getMode()==forge.game.trigger.TriggerType.ManaAdded)return false;
+            for(var r:c.getReplacementEffects())if(r.getMode()==forge.game.replacement.ReplacementType.ProduceMana)return false;
+        }
+        return true;
+    }
     static boolean payHumanManaRemainder(forge.game.mana.ManaCostBeingPaid cost,SpellAbility source,boolean effect,forge.game.mana.ManaConversionMatrix conversion){
         if(cost.isPaid())return true;
         List<SpellAbility> offered=availableManaAbilities();
@@ -767,7 +856,20 @@ public final class ForgeLandEngine {
         boolean blackLifeDeclined=local.hasKeyword("PayLifeInsteadOf:B") && cost.getUnpaidShards(forge.card.mana.ManaCostShard.BLACK)>0;
         if(!blackLifeDeclined && offered.stream().allMatch(ForgeLandEngine::automaticManaCost)){
             researchCallbackAudit.add("explicit-auto-tap-policy-fixed-source-costs");
-            return ComputerUtilMana.payManaCost(cost,source,local,effect);
+            // Forge may return newly tapped sources' mana in place of the original
+            // floating lots on failure. Test the adjusted cost first in this case.
+            if(!effect && source!=null && source==announcingHandSpell && basicFloatingX(cost,source,offered)){
+                researchCallbackAudit.add("checked-basic-floating-x");
+                if(!ComputerUtilMana.canPayManaCost(cost,source,local,effect)){
+                    unpaidHandSpellX=source.getXManaCostPaid();
+                    return false;
+                }
+            }
+            boolean paid=ComputerUtilMana.payManaCost(cost,source,local,effect);
+            // This is a real refused payment, not a prediction from available lands.
+            if(!paid && !cost.isPaid() && !effect && source!=null && source==announcingHandSpell)
+                unpaidHandSpellX=source.getXManaCostPaid();
+            return paid;
         }
         List<SpellAbility> automaticPlan=automaticPaymentPlan(cost,source,effect);
         if(automaticPlan!=null){
@@ -783,12 +885,24 @@ public final class ForgeLandEngine {
         forge.game.staticability.StaticAbilityManaConvert.manaConvert(local.getManaPool(),local,source.getHostCard(),source);
         for(int step=0;step<256;step++){
             if(local.getManaPool().payManaCostFromPool(cost,source,false,source.getPayingMana()))return true;
-            offered=availableManaAbilities();
+            offered=landPaymentSources(availableManaAbilities(),cost);
             if(offered.isEmpty()){
                 return false;
             }
-            List<SpellAbility> selected=optionChoice("Choose a mana source for "+source.getHostCard().getName(),offered,1,1,a->a.getHostCard().getName()+" #"+a.getHostCard().getId()+": "+a.toString(),source);
-            if(!forge.game.player.PlaySpellAbility.playSpellAbility(local.getController(),local,selected.get(0)))return false;
+            List<SpellAbility> selected=chooseManaSource(source,offered);
+            SpellAbility mana=selected.get(0);
+            // When a paid tap is the last source for a single shard, keep
+            // Forge's confirmation and avoid colors that cannot pay the spell.
+            int payable=0;
+            if(offered.size()==1 && cost.getUnpaidShards().size()==1 && mana.getHostCard().isLand() && manaLandPayment(mana)
+                && "Any".equals(mana.getParam("Produced")) && printedManaMask(mana,true)!=0
+                && SIMPLE_MANA_PARAMS.containsAll(mana.getMapParams().keySet()) && mana.getManaPart()!=null
+                && (mana.getManaPart().getExpressChoice()==null || mana.getManaPart().getExpressChoice().isEmpty()))
+                for(byte color:forge.card.MagicColor.WUBRG)if(cost.isAnyPartPayableWith(color,local.getManaPool()))payable|=color;
+            boolean hint=Integer.bitCount(payable)==1;
+            if(hint)mana.setManaExpressChoice(forge.card.ColorSet.fromMask(payable));
+            try{if(!forge.game.player.PlaySpellAbility.playSpellAbility(local.getController(),local,mana))return false;}
+            finally{if(hint)mana.getManaPart().clearExpressChoice();}
         }
         throw new UnsupportedOperationException("Mana payment exceeded its bounded activation count");
     }
@@ -800,6 +914,12 @@ public final class ForgeLandEngine {
             if(n<0 || n>choices.size())return null;
             if(n==0)return forge.game.cost.PaymentDecision.card(new CardCollection());
             JsonObject context=choiceSource(ability);
+            if(cost instanceof forge.game.cost.CostDiscard)context.addProperty("context","discard-cost");
+            else if(cost instanceof forge.game.cost.CostSacrifice)context.addProperty("context","sacrifice-cost");
+            else if(cost instanceof forge.game.cost.CostReturn)context.addProperty("context","return-cost");
+            else if(cost instanceof forge.game.cost.CostTapType)context.addProperty("context","tap-cost");
+            else if(cost instanceof forge.game.cost.CostExile)context.addProperty("context","exile-cost");
+            else if(cost instanceof forge.game.cost.CostReveal)context.addProperty("context","reveal-cost");
             List<Card> picked=selectChoice("cards-effect",instruction,choices,n,n,false,c->{JsonObject o=new JsonObject();o.addProperty("forgeId",c.getId());o.addProperty("label",c.getName());o.addProperty("entityKind","card");o.addProperty("privateToSeat",inputSeat());o.addProperty("identityVisible",true);return o;},context);
             return forge.game.cost.PaymentDecision.card(picked);
         }
@@ -810,6 +930,18 @@ public final class ForgeLandEngine {
         }
         private forge.game.cost.PaymentDecision decideForActor(forge.game.cost.CostPart cost){
             if(!cost.canPay(ability,player,isEffect()))return null;
+            if(cost instanceof forge.game.cost.CostRemoveStoredRoll stored){
+                if("All".equals(cost.getAmount()))return forge.game.cost.PaymentDecision.number(1);
+                var rolls=source.getStoredRolls();
+                if(rolls==null || rolls.isEmpty())return null;
+                if(stored.getValidResult()!=null){
+                    int n=Integer.parseInt(stored.getValidResult());
+                    return rolls.contains(n)?forge.game.cost.PaymentDecision.number(n):null;
+                }
+                var offered=forge.game.ability.effects.RollDiceEffect.getResultsList(rolls,6,source.getController());
+                var chosen=player.getController().chooseRollToModify(offered);
+                return chosen==null?null:forge.game.cost.PaymentDecision.number(chosen.getModifiedValue());
+            }
             if(cost instanceof forge.game.cost.CostTap || cost instanceof forge.game.cost.CostUntap)return forge.game.cost.PaymentDecision.number(1);
             if(cost instanceof forge.game.cost.CostPartMana)return forge.game.cost.PaymentDecision.number(0);
             if(cost instanceof forge.game.cost.CostPromiseGift gift){
@@ -861,6 +993,10 @@ public final class ForgeLandEngine {
                 int n=cost.getAbilityAmount(ability);
                 if(!player.canPayLife(n,isEffect(),ability))return null;
                 if(n==0 || ability.getPayCosts()!=null && ability.getPayCosts().isMandatory() || booleanChoice(ability,"Pay "+n+" life for "+source.getName()+"?","life-payment",n))return forge.game.cost.PaymentDecision.number(n);
+                // Declining a cost for a land activation or a mana ability
+                // is an intentional cancellation. Declined ETB payments still
+                // resolve their replacement normally.
+                if(!isEffect() && ability.isActivatedAbility() && (ability.isManaAbility() || source.isLand()))humanPaymentCancelled=true;
                 return null;
             }
             if(cost instanceof forge.game.cost.CostPayEnergy){
@@ -906,6 +1042,7 @@ public final class ForgeLandEngine {
         @Override public forge.game.cost.PaymentDecision visit(forge.game.cost.CostFlipCoin cost){return decide(cost);}
         @Override public forge.game.cost.PaymentDecision visit(forge.game.cost.CostForage cost){return decide(cost);}
         @Override public forge.game.cost.PaymentDecision visit(forge.game.cost.CostRollDice cost){return decide(cost);}
+        @Override public forge.game.cost.PaymentDecision visit(forge.game.cost.CostRemoveStoredRoll cost){return decide(cost);}
         @Override public forge.game.cost.PaymentDecision visit(forge.game.cost.CostMill cost){return decide(cost);}
         @Override public forge.game.cost.PaymentDecision visit(forge.game.cost.CostAddMana cost){return decide(cost);}
         @Override public forge.game.cost.PaymentDecision visit(forge.game.cost.CostPayLife cost){return decide(cost);}
@@ -1032,15 +1169,15 @@ public final class ForgeLandEngine {
             if(horde!=null && getPlayer()==opponent)return horde.cast(this,chosen);
             if(getPlayer()!=local || !normalGame())return super.playChosenSpellAbility(chosen);
             if(fullHumanChoices){
-                targetCancelled=false;humanPaymentCancelled=false;
+                targetCancelled=false;humanPaymentCancelled=false;unpaidHandSpellX=null;
                 if(chosen.isSpell())chosen=chooseHumanCastAbility(chosen.getHostCard());
                 else if(chosen.isLandAbility())chosen=chooseHumanLandAbility(chosen.getHostCard());
-                boolean played=chosen!=null && (chosen.isLandAbility()?playHumanLand(chosen):forge.game.player.PlaySpellAbility.playSpellAbility(this,local,chosen));
+                boolean played=chosen!=null && (chosen.isLandAbility()?playHumanLand(chosen):playHumanDeclaration(chosen));
                 // Canceling the offered prepayment targets is a successful UI
                 // action. Forge correctly returns false for the unplayed ability;
                 // do not turn that explicit cancellation into a rejected command.
                 boolean canceled=targetCancelled || humanPaymentCancelled;
-                if(!played && !canceled)failedPlays.put(currentRequest.get("id").getAsString(),"Human play could not complete its original Forge costs");
+                if(!played && !canceled)failedPlays.put(currentRequest.get("id").getAsString(),castRejection("Human play could not complete its original Forge costs"));
                 return played;
             }
             boolean played;
@@ -1319,19 +1456,186 @@ public final class ForgeLandEngine {
         return selectChoice("card-name",prompt,offered,1,1,false,face->{JsonObject value=new JsonObject();value.addProperty("label",face.getName());value.addProperty("nativeTitleId",CARD_NAME_IDS.get(face.getName()));return value;},choiceSource(source)).get(0).getName();
     }
     static int numberChoice(SpellAbility source,String prompt,int minimum,int maximum){
+        return numberChoice(source,prompt,minimum,maximum,null);
+    }
+    static Integer numberChoice(SpellAbility source,String prompt,int minimum,int maximum,String context){
         if(maximum<minimum)throw new IllegalArgumentException("Invalid numeric choice bounds");
         if(minimum==maximum){researchCallbackAudit.add("forced-number:"+minimum);return minimum;}
-        JsonObject spec=choiceSpec("number",prompt);spec.addProperty("min",minimum);spec.addProperty("max",maximum);int[] result={minimum};
+        JsonObject spec=choiceSpec("number",prompt);spec.addProperty("min",minimum);spec.addProperty("max",maximum);Integer[] result={minimum};
+        if(context!=null)spec.addProperty("context",context);
         for(var field:choiceSource(source).entrySet())spec.add(field.getKey(),field.getValue());
-        sharedDecision(spec,values->{if(values==null || values.size()!=1)throw new IllegalArgumentException("Choose exactly one number");JsonObject value=values.get(0).getAsJsonObject();choiceFields(value,"number");int number=choiceInteger(value,"number");if(number<minimum || number>maximum)throw new IllegalArgumentException("Number is outside Forge bounds");result[0]=number;});return result[0];
+        boolean canCancel="announce-x".equals(context) && source!=null && source==announcingHandSpell;
+        if(canCancel)spec.addProperty("cancelX",true);
+        sharedDecision(spec,values->{
+            if(values==null || values.size()!=1)throw new IllegalArgumentException("Choose exactly one number");
+            JsonObject value=values.get(0).getAsJsonObject();
+            if(canCancel && value.has("cancelX") && value.get("cancelX").isJsonPrimitive() &&
+               value.getAsJsonPrimitive("cancelX").isBoolean() && value.get("cancelX").getAsBoolean()){
+                choiceFields(value,"cancelX");
+                // Null is Forge's own decline signal, before setupTargets/payCost.
+                humanPaymentCancelled=true;result[0]=null;return;
+            }
+            choiceFields(value,"number");int number=choiceInteger(value,"number");
+            if(number<minimum || number>maximum)throw new IllegalArgumentException("Number is outside Forge bounds");
+            result[0]=number;
+        });
+        return result[0];
+    }
+    // Forge retains the other applicable replacements during the selected
+    // one. Only annotate a unanimous set of simple, unconditional effects.
+    static forge.game.ability.ApiType pendingLandOrientation(SpellAbility ability){
+        var current=ability.getRootAbility().getReplacementEffect();
+        var pending=current==null?null:current.getOtherChoices();
+        if(pending==null || pending.isEmpty())return null;
+        forge.game.ability.ApiType result=null;
+        for(var effect:pending){
+            if(effect.hasRun() || effect.isSuppressed() || effect.getMode()!=forge.game.replacement.ReplacementType.Moved
+                || !"Battlefield".equals(effect.getParam("Destination")) || !"Updated".equals(effect.getParam("ReplacementResult"))
+                || !Set.of("Event","ValidCard","Destination","ReplaceWith","ReplacementResult","ActiveZones","Description").containsAll(effect.getMapParams().keySet()))return null;
+            SpellAbility change=effect.getOverridingAbility();
+            if(change==null || change.getSubAbility()!=null || !"True".equals(change.getParam("ETB"))
+                || !"ReplacedCard".equals(change.getParam("Defined")) || !Set.of("DB","ETB","Defined").containsAll(change.getMapParams().keySet()))return null;
+            var api=change.getApi();
+            if(api!=forge.game.ability.ApiType.Tap && api!=forge.game.ability.ApiType.Untap || result!=null && result!=api)return null;
+            result=api;
+        }
+        return result;
+    }
+    // Printed offers describe what the selected source can add before any
+    // replacement effects. Actual mana in the pool is still read from Forge.
+    static int printedManaMask(SpellAbility ability,boolean choices){
+        if(ability.getApi()!=forge.game.ability.ApiType.Mana || ability.getSubAbility()!=null
+            || ability.hasParam("RestrictValid") || ability.hasParam("Amount") && !"1".equals(ability.getParam("Amount")))return 0;
+        String produced=ability.getParam("Produced");
+        if(produced==null)return 0;
+        if(produced.length()==1)return forge.card.mana.ManaAtom.fromName(produced.charAt(0));
+        if(!choices)return 0;
+        if("Any".equals(produced))return forge.card.mana.ManaAtom.ALL_MANA_COLORS;
+        if(!produced.startsWith("Combo "))return 0;
+        int mask=0;
+        for(String symbol:produced.substring(6).split(" ")){
+            if(symbol.length()!=1 || "WUBRGC".indexOf(symbol)<0)return 0;
+            mask|=forge.card.mana.ManaAtom.fromName(symbol.charAt(0));
+        }
+        return mask;
+    }
+    private static final Set<String> SIMPLE_MANA_PARAMS=Set.of("AB","Produced","Amount","Secondary","Cost","SpellDescription");
+    static int fixedLandOffer(SpellAbility ability){
+        if(!ability.getHostCard().isLand() || !"T".equals(ability.getParam("Cost"))
+            || !SIMPLE_MANA_PARAMS.containsAll(ability.getMapParams().keySet())
+            || ability.getPayCosts()==null || !ability.getPayCosts().hasTapCost() || ability.getPayCosts().getCostParts().size()!=1)return 0;
+        return printedManaMask(ability,false);
+    }
+    // Inform the browser about printed costs without advertising a life payment
+    // as a free, batchable mana action. Dynamic amounts still need Forge's prompt.
+    static int printedTapLife(SpellAbility ability){
+        if(!ability.getHostCard().isLand() || !manaLandPayment(ability)
+            || !SIMPLE_MANA_PARAMS.containsAll(ability.getMapParams().keySet()))return 0;
+        for(var part:ability.getPayCosts().getCostParts())
+            if(part instanceof forge.game.cost.CostPayLife life && life.getAmount()!=null && life.getAmount().matches("[1-9][0-9]{0,8}"))
+                return Integer.parseInt(life.getAmount());
+        return 0;
+    }
+    static boolean manaLandPayment(SpellAbility ability){
+        if(!ability.isActivatedAbility() || !ability.isManaAbility() || ability.getPayCosts()==null
+            || !ability.getPayCosts().hasTapCost() || ability.getPayCosts().getCostParts().size()!=2)return false;
+        for(var part:ability.getPayCosts().getCostParts())if(part instanceof forge.game.cost.CostPayLife)return true;
+        return false;
+    }
+    static boolean fetchLifePayment(SpellAbility ability){
+        return ability!=null && ability.getHostCard()!=null && ability.getHostCard().isLand() && ability.isActivatedAbility() && ability.getApi()==forge.game.ability.ApiType.ChangeZone
+            && "Library".equals(ability.getParam("Origin")) && "Battlefield".equals(ability.getParam("Destination"))
+            && ability.getPayCosts()!=null && ability.getPayCosts().hasTapCost() && ability.getPayCosts().getCostParts().size()==3
+            && ability.getPayCosts().getCostParts().stream().anyMatch(c->c instanceof forge.game.cost.CostPayLife)
+            && ability.getPayCosts().getCostParts().stream().anyMatch(c->c instanceof forge.game.cost.CostSacrifice && c.payCostFromSource());
+    }
+    // Actual optional costs only. Fetch activation, fetched land entry and
+    // mana payments are independent, even when two are presented back to back.
+    static void describeLandPayment(JsonObject spec,SpellAbility ability,int cost){
+        if(ability==null || ability.getHostCard()==null)return;
+        Card land=ability.getHostCard();
+        if(!land.isLand())return;
+        boolean entry=ability.getApi()==forge.game.ability.ApiType.Tap && "True".equals(ability.getParam("ETB"))
+            && "Self".equals(ability.getParam("Defined")) && "You".equals(ability.getParam("UnlessPayer"))
+            && ("PayLife<"+cost+">").equals(ability.getParam("UnlessCost"));
+        boolean fetch=fetchLifePayment(ability);
+        int manaId=manaLandPayment(ability)?nativeAbility(ability,false):0;
+        if(!entry && !fetch && manaId<=0)return;
+        Integer group=CARD_GROUP_IDS.get(presentationKey(land));
+        if(group==null)return; // Retain the ordinary life choice for an unknown face.
+        String name=land.getName();
+        spec.addProperty("landName",name);
+        spec.addProperty("sourceGrpId",group);
+        spec.addProperty("lifeBefore",local.getLife());
+        spec.addProperty("lifeAfter",local.getLife()-cost);
+        String prompt="Pay "+cost+" life";
+        if(entry){
+            spec.addProperty("landEntryPayment",true);
+            spec.addProperty("landAlreadyTapped",land.isTapped());
+            var pending=pendingLandOrientation(ability);
+            prompt+=" for "+name+"?";
+            if(pending==forge.game.ability.ApiType.Untap){
+                spec.addProperty("landOtherUntap",true);
+                prompt+=" Another effect can still untap it.";
+            }else if(land.isTapped())prompt+=" It is already tapped. Paying will not untap it.";
+            else if(pending==forge.game.ability.ApiType.Tap){
+                spec.addProperty("landOtherTap",true);
+                prompt+=" Another effect can still tap it.";
+            }else prompt+=" Otherwise it enters tapped.";
+        }else if(fetch){
+            spec.addProperty("fetchLandPayment",true);
+            prompt+=" and sacrifice "+name+" to search your library?";
+        }else{
+            spec.addProperty("landManaPayment",true);
+            spec.addProperty("sourceAbilityId",manaId);
+            int offered=printedManaMask(ability,true);
+            if(offered==forge.card.MagicColor.ALL_COLORS && ability.getManaPart()!=null){
+                String chosen=ability.getManaPart().getExpressChoice();
+                if(chosen!=null && chosen.length()==1 && "WUBRG".indexOf(chosen)>=0)offered=forge.card.mana.ManaAtom.fromName(chosen);
+            }
+            if(offered>0)spec.addProperty("manaOfferMask",offered);
+            prompt+=" to tap "+name+" for mana?";
+        }
+        spec.addProperty("prompt",prompt);
+    }
+    // Preview a fixed, single-part trigger cost. Do not convert acceptance
+    // into payment: Forge retains control of any payment and its timing.
+    static void describeTriggerCost(JsonObject spec,SpellAbility source){
+        if(!(source instanceof forge.game.trigger.WrappedAbility trigger))return;
+        SpellAbility wrapped=trigger.getWrappedAbility();
+        if(wrapped==null || wrapped.getPayCosts()==null)return;
+        var parts=wrapped.getPayCosts().getCostParts();
+        if(parts.size()!=1 || wrapped.getPayCosts().hasXInAnyCostPart())return;
+        var part=parts.get(0);
+        if(part instanceof forge.game.cost.CostPartMana mana){
+            var cost=mana.getMana();
+            if(cost!=null && cost.isPureGeneric() && cost.getGenericCost()>0)spec.addProperty("triggerCostMana",cost.getGenericCost());
+        }
+        else if(part instanceof forge.game.cost.CostPayLife life && life.getAmount()!=null && life.getAmount().matches("[1-9][0-9]{0,8}"))
+            spec.addProperty("triggerCostLife",Integer.parseInt(life.getAmount()));
     }
     static boolean booleanChoice(SpellAbility source,String prompt,String context){
         return booleanChoice(source,prompt,context,null);
     }
     static boolean booleanChoice(SpellAbility source,String prompt,String context,Integer paymentAmount){
+        return booleanChoice(source,prompt,context,paymentAmount,0,0,0,0);
+    }
+    static boolean booleanChoice(SpellAbility source,String prompt,String context,Integer paymentAmount,
+                                 int manaMask,int lifeReserved,int symbol,int symbolCount){
         if(scenario.equals("card-family") && fixtureConfig!=null && fixtureConfig.has("traceChoices") && fixtureConfig.get("traceChoices").getAsBoolean())researchEvent(Map.of("kind","choice-callsite","context",context,"prompt",prompt,"callers",StackWalker.getInstance().walk(s->s.limit(10).map(Object::toString).toList())));
         JsonObject spec=choiceSpec("confirm",prompt);spec.addProperty("context",context);boolean[] result={false};
         if(paymentAmount!=null){if(paymentAmount<0 || !Set.of("life-payment","phyrexian-payment","energy-payment").contains(context))throw new IllegalArgumentException("Invalid explicit payment presentation");spec.addProperty(context.equals("energy-payment")?"energyAmount":"lifeAmount",paymentAmount);}
+        // The life payment is committed once, after all the symbols are
+        // chosen. Include prior choices in the preview without spending them.
+        if(fullHumanChoices && symbol>0 && paymentAmount!=null){
+            spec.addProperty("manaAlternativeMask",manaMask);
+            spec.addProperty("lifeReserved",lifeReserved);
+            spec.addProperty("paymentSymbol",symbol);
+            spec.addProperty("paymentSymbolCount",symbolCount);
+            spec.addProperty("lifeBefore",local.getLife());
+            spec.addProperty("lifeAfter",local.getLife()-lifeReserved-paymentAmount);
+        }else if(fullHumanChoices && "life-payment".equals(context) && paymentAmount!=null && paymentAmount>0)describeLandPayment(spec,source,paymentAmount);
+        if(fullHumanChoices && "optional-trigger".equals(context))describeTriggerCost(spec,source);
         for(var field:choiceSource(source).entrySet())spec.add(field.getKey(),field.getValue());
         sharedDecision(spec,values->{if(values==null || values.size()!=1)throw new IllegalArgumentException("Choose exactly one confirmation");JsonObject value=values.get(0).getAsJsonObject();choiceFields(value,"accept");JsonElement accept=value.get("accept");if(!accept.isJsonPrimitive() || !accept.getAsJsonPrimitive().isBoolean())throw new IllegalArgumentException("Confirmation must be boolean");result[0]=accept.getAsBoolean();});return result[0];
     }
@@ -1430,6 +1734,12 @@ public final class ForgeLandEngine {
             if(!outside.isEmpty()){context.add("typesAbsentFromInstalledArena",JSON.toJsonTree(outside));researchCallbackAudit.add("Arena protection type catalogue excludes: "+outside);}
             return selectChoice("type","Choose a protection card type",offered,1,1,false,label->{JsonObject value=new JsonObject();value.addProperty("nativeTypeId",ids.get(label.toLowerCase(Locale.ROOT)).getAsInt());value.addProperty("label",label);return value;},context).get(0);
         }
+        private JsonObject colorChoiceSource(SpellAbility source){
+            JsonObject context=choiceSource(source);
+            if(source!=null && (source.getApi()==forge.game.ability.ApiType.Mana || source.getApi()==forge.game.ability.ApiType.ManaReflected))
+                context.addProperty("context","mana-color");
+            return context;
+        }
         private List<forge.card.MagicColor.Color> colorChoice(String prompt,forge.card.ColorSet colors,int minimum,int maximum,boolean colorless,JsonObject context){
             List<forge.card.MagicColor.Color> options=new ArrayList<>(colors.getOrderedColors());
             if(colorless)options.add(forge.card.MagicColor.Color.COLORLESS);
@@ -1438,7 +1748,7 @@ public final class ForgeLandEngine {
         @Override public byte chooseColor(String prompt,SpellAbility source,forge.card.ColorSet colors){
             if(getPlayer()!=local)return super.chooseColor(prompt,source,colors);
             if(colors.countColors()<2){researchCallbackAudit.add("forced-color:"+colors.getColor());return colors.getColor();}
-            return colorChoice(prompt,colors,1,1,false,choiceSource(source)).get(0).getColorMask();
+            return colorChoice(prompt,colors,1,1,false,colorChoiceSource(source)).get(0).getColorMask();
         }
         @Override public byte chooseColorAllowColorless(String prompt,Card source,forge.card.ColorSet colors){
             if(getPlayer()!=local)return super.chooseColorAllowColorless(prompt,source,colors);
@@ -1448,7 +1758,7 @@ public final class ForgeLandEngine {
         }
         @Override public forge.card.ColorSet chooseColors(String prompt,SpellAbility source,int minimum,int maximum,forge.card.ColorSet colors){
             if(getPlayer()!=local)return super.chooseColors(prompt,source,minimum,maximum,colors);
-            return forge.card.ColorSet.fromEnums(colorChoice(prompt,colors,minimum,maximum,false,choiceSource(source)));
+            return forge.card.ColorSet.fromEnums(colorChoice(prompt,colors,minimum,maximum,false,colorChoiceSource(source)));
         }
         HeadlessChoiceController(Game g,Player p,LobbyPlayer l){super(g,p,l);}
         @Override public CardCollectionView orderMoveToZoneList(CardCollectionView cards,ZoneType destination,SpellAbility cause){
@@ -1462,10 +1772,14 @@ public final class ForgeLandEngine {
             if(getPlayer()==local && automaticExileOrder(cards,destination,cause))return new CardCollection(cards);
             if(getPlayer()==local && automaticGraveyardOrder(destination,cause,getPlayer()))return new CardCollection(cards);
             if(getPlayer()!=local || destination==ZoneType.Graveyard && cards.stream().noneMatch(c->c.isInZone(ZoneType.Library)))return super.orderMoveToZoneList(cards,destination,cause);
-            if(destination!=ZoneType.Library && destination!=ZoneType.Graveyard && destination!=ZoneType.Exile && destination!=ZoneType.Battlefield){unsupportedDecision="Unmapped shared ordering destination "+destination;throw new UnsupportedOperationException(unsupportedDecision);}
-            JsonObject context=choiceSource(cause);context.addProperty("destination",destination.name());context.addProperty("orderSemantics","Forge effect movement order; no implicit reversal");
+            // RepeatEach uses None to order processing (Sylvan Library), not
+            // to move cards. Preserve the player's order before its pay/return choices.
+            boolean processingOrder=destination==ZoneType.None && cause!=null && cause.getApi()==forge.game.ability.ApiType.RepeatEach;
+            if(!processingOrder && destination!=ZoneType.Library && destination!=ZoneType.Graveyard && destination!=ZoneType.Exile && destination!=ZoneType.Battlefield){unsupportedDecision="Unmapped shared ordering destination "+destination;throw new UnsupportedOperationException(unsupportedDecision);}
+            JsonObject context=choiceSource(cause);context.addProperty("destination",destination.name());context.addProperty("orderSemantics",processingOrder?"Forge effect processing order; no zone movement or implicit reversal":"Forge effect movement order; no implicit reversal");
+            if(processingOrder)context.addProperty("processingOrder",true);
             List<Card> offered=new ArrayList<>();for(Card card:cards)offered.add(card);
-            return new CardCollection(selectChoice("order","Order cards for "+destination.name(),offered,offered.size(),offered.size(),false,c->entityDescription(c,true),context));
+            return new CardCollection(selectChoice("order",processingOrder?"Choose the processing order":"Order cards for "+destination.name(),offered,offered.size(),offered.size(),false,c->entityDescription(c,true),context));
         }
         protected JsonObject entityDescription(GameEntity entity,boolean visible){
             JsonObject value=new JsonObject();value.addProperty("privateToSeat",inputSeat());
@@ -1512,17 +1826,21 @@ public final class ForgeLandEngine {
             if(getPlayer()!=local)return super.choosePermanentsToSacrifice(source,minimum,maximum,cards,prompt);
             return new CardCollection(entityChoice("sacrifice",prompt,cards,minimum,maximum,source,null));
         }
-        @Override public CardCollection chooseCardsToDiscardFrom(Player player,SpellAbility source,CardCollection cards,int minimum,int maximum,CardCollectionView visible){
-            if(getPlayer()!=local)return super.chooseCardsToDiscardFrom(player,source,cards,minimum,maximum,visible);
+        @Override public CardCollection chooseCardsToDiscardFrom(Player player,SpellAbility source,CardCollection cards,int minimum,int maximum,DelayedReveal reveal){
+            if(getPlayer()!=local)return super.chooseCardsToDiscardFrom(player,source,cards,minimum,maximum,reveal);
             List<Card> offered=new ArrayList<>();for(Card card:cards)offered.add(card);
             JsonObject context=choiceSource(source);JsonArray revealed=new JsonArray();
-            if(visible!=null)for(Card card:visible){JsonObject value=new JsonObject();value.addProperty("forgeId",card.getId());value.addProperty("label",card.getName());value.addProperty("privateToSeat",inputSeat());revealed.add(value);}
+            Set<Integer> visible=new HashSet<>();
+            if(reveal!=null)for(CardView card:reveal.getCards()){
+                visible.add(card.getId());
+                JsonObject value=new JsonObject();value.addProperty("forgeId",card.getId());value.addProperty("label",card.getName());value.addProperty("privateToSeat",inputSeat());revealed.add(value);
+            }
             context.add("revealed",revealed);
-            return new CardCollection(selectChoice("discard-effect","Choose cards to discard",offered,Math.min(minimum,offered.size()),Math.min(maximum,offered.size()),false,c->entityDescription(c,player==local || visible!=null && visible.contains(c)),context));
+            return new CardCollection(selectChoice("discard-effect","Choose cards to discard",offered,Math.min(minimum,offered.size()),Math.min(maximum,offered.size()),false,c->entityDescription(c,player==local || visible.contains(c.getId())),context));
         }
         @Override public CardCollectionView chooseCardsToDiscardFrom(Player player,SpellAbility source,CardCollection cards,int minimum,int maximum){
             if(getPlayer()!=local)return super.chooseCardsToDiscardFrom(player,source,cards,minimum,maximum);
-            return chooseCardsToDiscardFrom(player,source,cards,minimum,maximum,CardCollection.EMPTY);
+            return chooseCardsToDiscardFrom(player,source,cards,minimum,maximum,null);
         }
         @Override public org.apache.commons.lang3.tuple.ImmutablePair<CardCollection,CardCollection> arrangeForScry(CardCollection cards){if(getPlayer()!=local)return super.arrangeForScry(cards);return partitionChoice(cards,"bottom");}
         @Override public org.apache.commons.lang3.tuple.ImmutablePair<CardCollection,CardCollection> arrangeForSurveil(CardCollection cards){if(getPlayer()!=local)return super.arrangeForSurveil(cards);return partitionChoice(cards,"graveyard");}
@@ -1791,6 +2109,7 @@ public final class ForgeLandEngine {
         }
         @Override public int chooseNumberForKeywordCost(forge.game.spellability.SpellAbility a0,forge.game.cost.Cost a1,forge.game.keyword.KeywordInterface a2,java.lang.String a3,int a4) {
             if(getPlayer()!=local){return super.chooseNumberForKeywordCost(a0,a1,a2,a3,a4);}
+            if(fullHumanChoices)return numberChoice(a0,a3,0,a4);
             unsupportedDecision="Unmapped human callback: public int forge.ai.PlayerControllerAi.chooseNumberForKeywordCost(forge.game.spellability.SpellAbility,forge.game.cost.Cost,forge.game.keyword.KeywordInterface,java.lang.String,int)";throw new UnsupportedOperationException(unsupportedDecision);
         }
         @Override public int chooseSprocket(forge.game.card.Card a0,java.util.List<java.lang.Integer> a1) {
@@ -1801,7 +2120,7 @@ public final class ForgeLandEngine {
             if(getPlayer()!=local){return super.announceRequirements(a0,a1,a2,a3);}
             if(fullHumanChoices){
                 if("X".equals(a3) && a0.getPayCosts()!=null){Integer max=a0.getPayCosts().getMaxForNonManaX(a0,getPlayer(),false);if(max!=null)a2=Math.min(a2,max);}
-                return a1>a2?null:numberChoice(a0,"Choose "+a3+" for "+a0.getHostCard().getName(),a1,a2);
+                return a1>a2?null:numberChoice(a0,"Choose "+a3+" for "+a0.getHostCard().getName(),a1,a2,"X".equals(a3)?"announce-x":null);
             }
             unsupportedDecision="Unmapped human callback: public java.lang.Integer forge.ai.PlayerControllerAi.announceRequirements(forge.game.spellability.SpellAbility,int,int,java.lang.String)";throw new UnsupportedOperationException(unsupportedDecision);
         }
@@ -1809,9 +2128,19 @@ public final class ForgeLandEngine {
             if(getPlayer()!=local){return super.chooseRollToIgnore(a0);}
             unsupportedDecision="Unmapped human callback: public java.lang.Integer forge.ai.PlayerControllerAi.chooseRollToIgnore(java.util.List<java.lang.Integer>)";throw new UnsupportedOperationException(unsupportedDecision);
         }
-        @Override public java.lang.Integer chooseRollToModify(java.util.List<java.lang.Integer> a0) {
-            if(getPlayer()!=local){return super.chooseRollToModify(a0);}
-            unsupportedDecision="Unmapped human callback: public java.lang.Integer forge.ai.PlayerControllerAi.chooseRollToModify(java.util.List<java.lang.Integer>)";throw new UnsupportedOperationException(unsupportedDecision);
+        private static String dieLabel(DieRollResult roll){
+            return "d"+roll.getSides()+" rolled "+roll.getNaturalValue()+
+                (roll.getNaturalValue()==roll.getModifiedValue()?"":" (now "+roll.getModifiedValue()+")");
+        }
+        @Override public DieRollResult chooseRollToModify(List<DieRollResult> rolls) {
+            if(getPlayer()!=local)return super.chooseRollToModify(rolls);
+            if(fullHumanChoices)return optionChoice("Choose a roll to modify",rolls,0,1,ResearchStrictController::dieLabel,null).stream().findFirst().orElse(null);
+            unsupportedDecision="Unmapped human callback: chooseRollToModify";throw new UnsupportedOperationException(unsupportedDecision);
+        }
+        @Override public StaticAbility chooseAbilityToModifyWith(List<StaticAbility> abilities,String prompt) {
+            if(getPlayer()!=local)return super.chooseAbilityToModifyWith(abilities,prompt);
+            if(fullHumanChoices)return optionChoice(prompt,abilities,0,1,a->a.getHostCard().getName()+" — "+a,null).stream().findFirst().orElse(null);
+            unsupportedDecision="Unmapped human callback: chooseAbilityToModifyWith";throw new UnsupportedOperationException(unsupportedDecision);
         }
         @Override public Object vote(SpellAbility source,String prompt,List<Object> options,com.google.common.collect.ListMultimap<Object,Player> votes,Player voter,boolean optional) {
             if(getPlayer()!=local)return super.vote(source,prompt,options,votes,voter,optional);
@@ -1922,9 +2251,13 @@ public final class ForgeLandEngine {
             if(getPlayer()!=local){return super.chooseCardsYouWonToAddToDeck(a0);}
             unsupportedDecision="Unmapped human callback: public java.util.List<forge.item.PaperCard> forge.ai.PlayerControllerAi.chooseCardsYouWonToAddToDeck(java.util.List<forge.item.PaperCard>)";throw new UnsupportedOperationException(unsupportedDecision);
         }
-        @Override public java.util.List<java.lang.Integer> chooseDiceToReroll(java.util.List<java.lang.Integer> a0) {
-            if(getPlayer()!=local){return super.chooseDiceToReroll(a0);}
-            unsupportedDecision="Unmapped human callback: public java.util.List<java.lang.Integer> forge.ai.PlayerControllerAi.chooseDiceToReroll(java.util.List<java.lang.Integer>)";throw new UnsupportedOperationException(unsupportedDecision);
+        @Override public List<DieRollResult> chooseDiceToReroll(List<DieRollResult> rolls,int minimum,int maximum) {
+            if(getPlayer()!=local)return super.chooseDiceToReroll(rolls,minimum,maximum);
+            if(fullHumanChoices){
+                var selected=optionChoice("Choose dice to reroll",rolls,minimum,Math.min(maximum,rolls.size()),ResearchStrictController::dieLabel,null);
+                return rolls.stream().filter(r->selected.stream().anyMatch(s->s==r)).collect(java.util.stream.Collectors.toList());
+            }
+            unsupportedDecision="Unmapped human callback: chooseDiceToReroll";throw new UnsupportedOperationException(unsupportedDecision);
         }
         @Override public java.util.Map<forge.game.GameEntity, java.lang.Integer> divideShield(forge.game.card.Card a0,java.util.Map<forge.game.GameEntity, java.lang.Integer> a1,int a2) {
             if(getPlayer()!=local){return super.divideShield(a0,a1,a2);}
@@ -2009,7 +2342,7 @@ public final class ForgeLandEngine {
         @Override public forge.game.ability.effects.RollDiceEffect.DieRollResult chooseRollToSwap(java.util.List<forge.game.ability.effects.RollDiceEffect.DieRollResult> p0){try(HumanContext ignored=new HumanContext(getPlayer())){return super.chooseRollToSwap(p0);}}
         @Override public forge.game.card.Card chooseSingleCardForZoneChange(forge.game.zone.ZoneType p0,java.util.List<forge.game.zone.ZoneType> p1,forge.game.spellability.SpellAbility p2,forge.game.card.CardCollection p3,forge.game.player.DelayedReveal p4,java.lang.String p5,boolean p6,forge.game.player.Player p7){try(HumanContext ignored=new HumanContext(getPlayer())){return super.chooseSingleCardForZoneChange(p0,p1,p2,p3,p4,p5,p6,p7);}}
         @Override public forge.game.card.Card chooseCardToKeepStickers(forge.game.card.CardCollectionView p0){try(HumanContext ignored=new HumanContext(getPlayer())){return super.chooseCardToKeepStickers(p0);}}
-        @Override public forge.game.card.CardCollection chooseCardsToDiscardFrom(forge.game.player.Player p0,forge.game.spellability.SpellAbility p1,forge.game.card.CardCollection p2,int p3,int p4,forge.game.card.CardCollectionView p5){try(HumanContext ignored=new HumanContext(getPlayer())){return super.chooseCardsToDiscardFrom(p0,p1,p2,p3,p4,p5);}}
+        @Override public forge.game.card.CardCollection chooseCardsToDiscardFrom(forge.game.player.Player p0,forge.game.spellability.SpellAbility p1,forge.game.card.CardCollection p2,int p3,int p4,DelayedReveal p5){try(HumanContext ignored=new HumanContext(getPlayer())){return super.chooseCardsToDiscardFrom(p0,p1,p2,p3,p4,p5);}}
         @Override public forge.game.card.CardCollection chooseCardsForEffectMultiple(java.util.Map<java.lang.String, forge.game.card.CardCollection> p0,forge.game.spellability.SpellAbility p1,java.lang.String p2,boolean p3){try(HumanContext ignored=new HumanContext(getPlayer())){return super.chooseCardsForEffectMultiple(p0,p1,p2,p3);}}
         @Override public forge.game.card.CardCollection orderAttackers(forge.game.card.Card p0,forge.game.card.CardCollection p1){try(HumanContext ignored=new HumanContext(getPlayer())){return super.orderAttackers(p0,p1);}}
         @Override public forge.game.card.CardCollection orderBlocker(forge.game.card.Card p0,forge.game.card.Card p1,forge.game.card.CardCollection p2){try(HumanContext ignored=new HumanContext(getPlayer())){return super.orderBlocker(p0,p1,p2);}}
@@ -2048,7 +2381,8 @@ public final class ForgeLandEngine {
         @Override public int chooseStickerNamePosition(forge.game.card.sticker.Sticker p0,forge.game.card.Card p1){try(HumanContext ignored=new HumanContext(getPlayer())){return super.chooseStickerNamePosition(p0,p1);}}
         @Override public java.lang.Integer announceRequirements(forge.game.spellability.SpellAbility p0,int p1,int p2,java.lang.String p3){try(HumanContext ignored=new HumanContext(getPlayer())){return super.announceRequirements(p0,p1,p2,p3);}}
         @Override public java.lang.Integer chooseRollToIgnore(java.util.List<java.lang.Integer> p0){try(HumanContext ignored=new HumanContext(getPlayer())){return super.chooseRollToIgnore(p0);}}
-        @Override public java.lang.Integer chooseRollToModify(java.util.List<java.lang.Integer> p0){try(HumanContext ignored=new HumanContext(getPlayer())){return super.chooseRollToModify(p0);}}
+        @Override public DieRollResult chooseRollToModify(List<DieRollResult> p0){try(HumanContext ignored=new HumanContext(getPlayer())){return super.chooseRollToModify(p0);}}
+        @Override public StaticAbility chooseAbilityToModifyWith(List<StaticAbility> p0,String p1){try(HumanContext ignored=new HumanContext(getPlayer())){return super.chooseAbilityToModifyWith(p0,p1);}}
         @Override public java.lang.Object vote(forge.game.spellability.SpellAbility p0,java.lang.String p1,java.util.List<java.lang.Object> p2,com.google.common.collect.ListMultimap<java.lang.Object, forge.game.player.Player> p3,forge.game.player.Player p4,boolean p5){try(HumanContext ignored=new HumanContext(getPlayer())){return super.vote(p0,p1,p2,p3,p4,p5);}}
         @Override public java.lang.String chooseProtectionType(forge.game.spellability.SpellAbility p0,java.util.List<java.lang.String> p1){try(HumanContext ignored=new HumanContext(getPlayer())){return super.chooseProtectionType(p0,p1);}}
         @Override public java.lang.String chooseCardName(forge.game.spellability.SpellAbility p0,java.util.List<forge.card.ICardFace> p1,java.lang.String p2){try(HumanContext ignored=new HumanContext(getPlayer())){return super.chooseCardName(p0,p1,p2);}}
@@ -2070,7 +2404,7 @@ public final class ForgeLandEngine {
         @Override public java.util.List<forge.game.spellability.SpellAbility> chooseSaToActivateFromOpeningHand(java.util.List<forge.game.spellability.SpellAbility> p0){try(HumanContext ignored=new HumanContext(getPlayer())){return super.chooseSaToActivateFromOpeningHand(p0);}}
         @Override public java.util.List<forge.game.spellability.SpellAbility> orderSimultaneousSa(java.util.List<forge.game.spellability.SpellAbility> p0){try(HumanContext ignored=new HumanContext(getPlayer())){return super.orderSimultaneousSa(p0);}}
         @Override public java.util.List<forge.item.PaperCard> chooseCardsYouWonToAddToDeck(java.util.List<forge.item.PaperCard> p0){try(HumanContext ignored=new HumanContext(getPlayer())){return super.chooseCardsYouWonToAddToDeck(p0);}}
-        @Override public java.util.List<java.lang.Integer> chooseDiceToReroll(java.util.List<java.lang.Integer> p0){try(HumanContext ignored=new HumanContext(getPlayer())){return super.chooseDiceToReroll(p0);}}
+        @Override public List<DieRollResult> chooseDiceToReroll(List<DieRollResult> p0,int p1,int p2){try(HumanContext ignored=new HumanContext(getPlayer())){return super.chooseDiceToReroll(p0,p1,p2);}}
         @Override public java.util.Map<forge.game.GameEntity, java.lang.Integer> divideShield(forge.game.card.Card p0,java.util.Map<forge.game.GameEntity, java.lang.Integer> p1,int p2){try(HumanContext ignored=new HumanContext(getPlayer())){return super.divideShield(p0,p1,p2);}}
         @Override public java.util.Map<forge.game.card.Card, forge.card.mana.ManaCostShard> chooseCardsForConvokeOrImprovise(forge.game.spellability.SpellAbility p0,forge.card.mana.ManaCost p1,forge.game.card.CardCollectionView p2,boolean p3,boolean p4,java.lang.Integer p5){try(HumanContext ignored=new HumanContext(getPlayer())){return super.chooseCardsForConvokeOrImprovise(p0,p1,p2,p3,p4,p5);}}
         @Override public java.util.Map<forge.game.card.Card, java.lang.Integer> assignCombatDamage(forge.game.card.Card p0,forge.game.card.CardCollectionView p1,forge.game.card.CardCollectionView p2,int p3,forge.game.GameEntity p4,boolean p5){try(HumanContext ignored=new HumanContext(getPlayer())){return super.assignCombatDamage(p0,p1,p2,p3,p4,p5);}}
@@ -2125,7 +2459,7 @@ public final class ForgeLandEngine {
         result.put("forgeId",c.getId());result.put("arenaId",1000+c.getId());result.put("name",c.getName());result.put("zone",pendingZone==null?c.getZone().getZoneType().name():pendingZone);
         result.put("owner",seat(c.getOwner()));result.put("controller",seat(c.getController()));result.put("tapped",c.isTapped());
         result.put("power",c.getNetPower());result.put("toughness",c.getNetToughness());result.put("sick",c.isSick());result.put("damage",c.getDamage());
-        result.put("token",c.isToken());result.put("colorMask",(int)c.getColor().getColor());result.put("phasedOut",c.isPhasedOut());
+        result.put("token",c.isToken() || fullHumanChoices && c.isInZone(ZoneType.Command) && visibleMonarch(c));result.put("colorMask",(int)c.getColor().getColor());result.put("phasedOut",c.isPhasedOut());
         if(fullHumanChoices && c.isCopiedSpell())result.put("ephemeralCopy",true);
         if(fullHumanChoices && c.isEmblem())result.put("objectKind","emblem");
         if(!presentationKey(c).equals(c.getName()))result.put("presentationKey",presentationKey(c));
@@ -2199,10 +2533,17 @@ public final class ForgeLandEngine {
         return choices.size()==1?choices.get(0):optionChoice("Choose which land face to play",choices,1,1,a->a.getCardState().getName(),null).get(0);
     }
     static boolean playHumanLand(SpellAbility a){if(!a.canPlay())return false;a.resolve();return true;}
+    // The Monarch is Forge's public command-zone rules object. Keep its own
+    // source identity for the end-step draw and combat-damage triggers. Other
+    // internal game effects must never become visible or playable cards.
+    static boolean visibleMonarch(Card c) {
+        return c.getGamePieceType()==forge.card.GamePieceType.EFFECT && "The Monarch".equals(c.getName())
+            && MAPPED_OBJECTS.contains("token:monarch") && "token:monarch".equals(presentationKey(c));
+    }
     static List<Object> zone(ZoneType type) {
         List<Object> result=new ArrayList<>();for(Card c:(type==ZoneType.Battlefield?game.getCardsIncludePhasingIn(type):(type==ZoneType.Stack || type==ZoneType.Graveyard || type==ZoneType.Command || type==ZoneType.Exile)?game.getCardsIn(type):local.getCardsIn(type))){
             if(fullHumanChoices && type==ZoneType.Exile && c.isFaceDown() && !c.mayPlayerLook(local))continue;
-            if(type==ZoneType.Command?c.isRealCommander() || fullHumanChoices && c.isEmblem():type!=ZoneType.Exile || c.isRealCommander() || c.isToken() || ADMITTED_CARDS.contains(c.getName()) || fullHumanChoices && MAPPED_OBJECTS.contains(presentationKey(c)))result.add(card(c));
+            if(type==ZoneType.Command?c.isRealCommander() || fullHumanChoices && (c.isEmblem() || visibleMonarch(c)):type!=ZoneType.Exile || c.isRealCommander() || c.isToken() || ADMITTED_CARDS.contains(c.getName()) || fullHumanChoices && MAPPED_OBJECTS.contains(presentationKey(c)))result.add(card(c));
         }return result;
     }
     static SpellAbility manaAbility(Card c) {
@@ -2315,10 +2656,40 @@ public final class ForgeLandEngine {
         }
         return true;
     }
+    // Only the hand spell selected by this explicit cast request can cancel
+    // its own X announcement. Never extend that permission to nested plays.
+    static SpellAbility announcingHandSpell;
+    static Integer unpaidHandSpellX;
+    static String castRejection(String fallback){
+        return unpaidHandSpellX!=null && unpaidHandSpellX>0
+            ?"Could not pay the mana cost for X = "+unpaidHandSpellX+". Try a smaller value or check your mana sources."
+            :fallback;
+    }
+    static boolean playHumanDeclaration(SpellAbility spell){
+        if(announcingHandSpell!=null || !spell.isSpell() || !spell.isBasicSpell() || spell.isCopied() ||
+           currentRequest==null || !currentRequest.has("op") || !"cast_spell".equals(currentRequest.get("op").getAsString()) ||
+           spell.getHostCard().getId()!=currentRequest.get("forgeId").getAsInt() || !spell.getHostCard().isInZone(ZoneType.Hand) ||
+           spell.getPayCosts()==null || !spell.getPayCosts().isOnlyManaCost() || spell.getPayCosts().getTotalMana().countX()==0)
+            return forge.game.player.PlaySpellAbility.playSpellAbility(local.getController(),local,spell);
+        announcingHandSpell=spell;
+        try{return forge.game.player.PlaySpellAbility.playSpellAbility(local.getController(),local,spell);}
+        finally{announcingHandSpell=null;}
+    }
     static SpellAbility chooseHumanCastAbility(Card c){
         List<SpellAbility> choices=probeAction(c,"cast-options",()->humanCastOptions(c));
         if(choices==null || choices.isEmpty())return null;
         return choices.size()==1?choices.get(0):optionChoice("Choose how to cast "+c.getName(),choices,1,1,a->a.getCardState().getName()+": "+a.toString()+" ["+a.getPayCosts()+"]",null).get(0);
+    }
+    // Retain the actual source of floating mana. The first printed ability can
+    // be unrelated (e.g. a shock land's enters-tapped replacement). Leave the
+    // identity absent if the producing ability has no native mapping.
+    static int producedManaAbility(Mana mana){
+        var part=mana.getManaAbility();
+        if(part==null || mana.getSourceCard()==null)return 0;
+        SpellAbility ability=part.getSourceSA();
+        if(ability==null || !ability.isManaAbility() || ability.getHostCard()==null
+            || ability.getHostCard().getId()!=mana.getSourceCard().getId())return 0;
+        return nativeAbility(ability,ability.isTrigger());
     }
     static int nativeAbility(SpellAbility a,boolean triggered){
         // Gained planeswalker abilities retain their source rule identity.
@@ -2335,8 +2706,18 @@ public final class ForgeLandEngine {
         if(id==0 && fullHumanChoices && a.getGrantorStatic()!=null)id=nativeAbilityFromBinding(a,triggered,ABILITY_BINDINGS.get(presentationKey(a.getGrantorStatic().getHostCard())));
         return id;
     }
+    static SpellAbility copyExpiryOrigin(SpellAbility a){
+        var trigger=a.getTrigger();if(trigger==null)return null;
+        var spawning=trigger.getSpawningAbility();
+        var rule=a instanceof forge.game.trigger.WrappedAbility wrapped?wrapped.getWrappedAbility():a;
+        return spawning!=null && spawning.getApi()==forge.game.ability.ApiType.CopyPermanent && "Exile".equals(spawning.getParam("AtEOT"))
+            && "Phase".equals(trigger.getParam("Mode")) && "End Of Turn".equals(trigger.getParam("Phase"))
+            && rule.getApi()==forge.game.ability.ApiType.ChangeZone && "DelayTriggerRememberedLKI".equals(rule.getParam("Defined"))
+            && "Battlefield".equals(rule.getParam("Origin")) && "Exile".equals(rule.getParam("Destination"))?spawning:null;
+    }
     static int nativeAbilityFromBinding(SpellAbility a,boolean triggered,JsonObject binding){
         if(binding==null)return 0;
+        if(triggered && copyExpiryOrigin(a)!=null && binding.has("copyExpiryTrigger"))return binding.get("copyExpiryTrigger").getAsInt();
         if(triggered && a.getTrigger()!=null){
             var triggers=binding.getAsJsonObject("triggerDescriptions");
             String description=a.getTrigger().getParam("TriggerDescription");
@@ -2349,6 +2730,14 @@ public final class ForgeLandEngine {
             // delayed Play rule after the granted keyword has left the stack.
             var trigger=a.getTrigger();
             var rule=a instanceof forge.game.trigger.WrappedAbility wrapped?wrapped.getWrappedAbility():a;
+            // Earthbend's generated return keeps the exact ability that created it.
+            var spawning=trigger.getSpawningAbility();
+            if(spawning!=null && spawning.getApi()==forge.game.ability.ApiType.Earthbend
+                && "When it dies or is exiled, return it to the battlefield tapped.".equals(description)
+                && "Battlefield".equals(trigger.getParam("Origin")) && "Card.IsTriggerRemembered".equals(trigger.getParam("ValidCard"))
+                && ("ChangesZone".equals(trigger.getParam("Mode")) && "Graveyard".equals(trigger.getParam("Destination")) || "Exiled".equals(trigger.getParam("Mode")))
+                && rule.getApi()==forge.game.ability.ApiType.ChangeZone && "DelayTriggerRemembered".equals(rule.getParam("Defined"))
+                && "Battlefield".equals(rule.getParam("Destination")) && "True".equals(rule.getParam("Tapped")))return nativeAbility(spawning,spawning.isTrigger());
             if(binding.has("reboundDelayedTrigger") && "DelayedTrigger".equals(trigger.getParam("DB")) && "Phase".equals(trigger.getParam("Mode")) && "Upkeep".equals(trigger.getParam("Phase")) && "You".equals(trigger.getParam("ValidPlayer")) && "You".equals(trigger.getParam("OptionalDecider")) && "Remembered".equals(trigger.getParam("RememberObjects")) && ("At the beginning of your next upkeep, you may cast "+rule.getCardState().toString()+" without paying its mana cost.").equals(description) && rule.getApi()==forge.game.ability.ApiType.Play)return binding.get("reboundDelayedTrigger").getAsInt();
         }
         var keyword=a.getKeyword();
@@ -2410,6 +2799,29 @@ public final class ForgeLandEngine {
         }
         return true;
     }
+    // An optional display hint for this target step only. A card name or a
+    // list of currently legal objects alone cannot identify its target rule.
+    static String singleTargetRule(SpellAbility part,Collection<forge.game.GameObject> offered){
+        if(targetMinimum!=1 || targetMaximum!=1 || offered.isEmpty() || part.getActivatingPlayer()!=local ||
+           part.getTargetingPlayer()!=null && part.getTargetingPlayer()!=local || part.isDividedAsYouChoose())return null;
+        var restrictions=part.getTargetRestrictions();
+        if(restrictions==null || restrictions.getZone()==null)return null;
+        String[] valid=restrictions.getValidTgts();
+        if(valid==null || valid.length!=1 || valid[0]==null || restrictions.isRandomTarget())return null;
+        String rule=valid[0];
+        if(rule.equals("Player") || rule.equals("Opponent"))
+            return offered.stream().allMatch(t->t instanceof Player p && (rule.equals("Player") || p.isOpponentOf(local)))?rule:null;
+        if(restrictions.getZone().equals(List.of(ZoneType.Stack))){
+            if(!"Spell".equals(part.getParam("TargetType")) || !offered.stream().allMatch(t->t instanceof SpellAbility sa && sa.isSpell()))return null;
+            return switch(rule){case "Card","Creature","Card.nonCreature"->rule;default->null;};
+        }
+        if(!restrictions.getZone().equals(List.of(ZoneType.Battlefield)) ||
+           !offered.stream().allMatch(t->t instanceof Card c && c.isInZone(ZoneType.Battlefield)))return null;
+        return switch(rule){
+            case "Creature","Creature.YouCtrl","Creature.OppCtrl","Creature.YouDontCtrl","Permanent","Permanent.nonLand","Land","Artifact","Enchantment"->rule;
+            default->null;
+        };
+    }
     static boolean selectHumanTargetsForPart(SpellAbility spell){
         return selectHumanTargetsForPart(spell,null,null);
     }
@@ -2452,6 +2864,10 @@ public final class ForgeLandEngine {
         }
         if(options.size()<targetMinimum)return false;
         if(fullHumanChoices && options.isEmpty() && targetMinimum==0){spell.resetTargets();return true;}
+        if(filter==null && exactCount==null){
+            String rule=singleTargetRule(spell,offered.values());
+            if(rule!=null)targetSourceContext.addProperty("targetRule",rule);
+        }
         targetOptionRefresh=values->{
             var selected=validatedHumanTargets(spell,values,offered,filter,false);var previous=spell.getTargets();spell.setTargets(selected);
             try{
@@ -2521,7 +2937,14 @@ public final class ForgeLandEngine {
     static Card findCard(int id){for(Card c:game.getCardsInGame())if(c.getId()==id)return c;throw new IllegalArgumentException("Unknown Forge card "+id);}
 
     static void remember(JsonObject request,JsonObject response) throws Exception {
-        String id=request.get("id").getAsString();acceptedRequests.put(id,response);requestBodies.put(id,request.deepCopy());
+        String id=request.get("id").getAsString();
+        // Attach the number only to the failed declaration's own refusal.
+        // Cancellations, unrelated errors and successful requests stay unchanged.
+        if(!response.get("accepted").getAsBoolean() && unpaidHandSpellX!=null && unpaidHandSpellX>0 &&
+           request.has("op") && Set.of("cast_spell","submit_choice").contains(request.get("op").getAsString()) &&
+           response.has("reason") && response.get("reason").isJsonPrimitive() &&
+           castRejection("").equals(response.get("reason").getAsString()))response.addProperty("unpaidX",unpaidHandSpellX);
+        acceptedRequests.put(id,response);requestBodies.put(id,request.deepCopy());
         if(journal!=null){journal.println(new Gson().toJson(Map.of("request",request,"response",response)));journal.flush();}
         write(ipc.resolve("responses").resolve(id+".json"),response);
     }
@@ -2640,6 +3063,8 @@ public final class ForgeLandEngine {
             if(kind.equals("legend_rule"))decision.addProperty("count",1);
             if(kind.equals("order_cards")){decision.addProperty("count",options.size());decision.addProperty("destination",orderDecisionZone);decision.addProperty("orderSemantics","movement insertion order; graveyard bottom to top");}
             if(kind.startsWith("mulligan"))decision.addProperty("mulligans",mulligans);
+            if(kind.equals("targets") && targetSourceContext!=null && targetSourceContext.has("targetRule"))
+                decision.add("targetRule",targetSourceContext.get("targetRule"));
             if(kind.equals("targets")){decision.addProperty("sourceForgeId",targetSourceId);decision.addProperty("sourceAbilityId",targetSourceAbilityId);decision.addProperty("minTargets",targetMinimum);decision.addProperty("maxTargets",targetMaximum);decision.addProperty("canCancel",!mandatoryTriggerTarget);if(targetSourceContext!=null && targetSourceContext.has("pendingCopyObject"))decision.add("pendingCopyObject",targetSourceContext.get("pendingCopyObject").deepCopy());}
             if(kind.equals("assign_damage")){decision.addProperty("sourceForgeId",damageSourceId);decision.addProperty("totalDamage",damageTotal);decision.addProperty("policy",damagePolicy);decision.addProperty("canCancel",damagePolicy.equals("divided-spell") && damageCanCancel);}
             if(kind.equals("commander_return")){decision.addProperty("sourceForgeId",commanderDecisionId);decision.addProperty("fromZone",findCard(commanderDecisionId).getZone().getZoneType().name());decision.addProperty("choiceZone",commanderDecisionZone);}
@@ -2796,11 +3221,22 @@ public final class ForgeLandEngine {
         List<Object> legalManaOffers=new ArrayList<>();
         if(offersReady)for(Card c:local.getCardsIn(ZoneType.Battlefield)){
             if(fullHumanChoices){
-                for(SpellAbility a:c.getManaAbilities()){
+                // A granted mana ability can duplicate a printed one. Each
+                // native action is identified by source and ability together.
+                var abilities=c.getManaAbilities();
+                Set<Integer> seen=abilities.size()>1?new HashSet<>():null;
+                for(SpellAbility a:abilities){
                     int nativeId=nativeAbility(a,false);
-                    if(nativeId!=0 && probeAction(c,"mana",()->humanManaAbility(c,nativeId))!=null){
+                    if(nativeId==0 || seen!=null && !seen.add(nativeId))continue;
+                    SpellAbility selected=probeAction(c,"mana",()->humanManaAbility(c,nativeId));
+                    if(selected!=null){
                         if(!legalMana.contains(c.getId()))legalMana.add(c.getId());
-                        legalManaOffers.add(Map.of("forgeId",c.getId(),"abilityId",nativeId));
+                        int output=selected==a?fixedLandOffer(selected):0;
+                        int life=selected==a && output==0 ? printedTapLife(selected):0;
+                        int printed=life>0?printedManaMask(selected,true):0;
+                        legalManaOffers.add(printed>0?Map.of("forgeId",c.getId(),"abilityId",nativeId,"tapLifeCost",life,"printedManaMask",printed)
+                            :output>0?Map.of("forgeId",c.getId(),"abilityId",nativeId,"manaOfferMask",output)
+                            :Map.of("forgeId",c.getId(),"abilityId",nativeId));
                     }
                 }
             }else if(probeAction(c,"mana",()->manaAbility(c))!=null)legalMana.add(c.getId());
@@ -2811,7 +3247,10 @@ public final class ForgeLandEngine {
         Map<Integer,Map<String,Object>> manaLots=new LinkedHashMap<>();
         for(Mana m:local.getManaPool()){
             int id=manaIds.computeIfAbsent(m,k->nextManaId++);var lot=manaLots.get(id);
-            if(lot==null){lot=new LinkedHashMap<>();lot.put("id",id);lot.put("color",(int)m.getColor());lot.put("sourceForgeId",m.getSourceCard().getId());lot.put("sourcePresentationKey",presentationKey(m.getSourceCard()));lot.put("count",0);manaLots.put(id,lot);}
+            if(lot==null){lot=new LinkedHashMap<>();lot.put("id",id);lot.put("color",(int)m.getColor());lot.put("sourceForgeId",m.getSourceCard().getId());lot.put("sourcePresentationKey",presentationKey(m.getSourceCard()));lot.put("count",0);
+                if(fullHumanChoices){int ability=producedManaAbility(m);if(ability>0)lot.put("sourceAbilityId",ability);}
+                manaLots.put(id,lot);
+            }
             lot.put("count",(int)lot.get("count")+1);
         }
         List<Object> mana=new ArrayList<>(manaLots.values());
@@ -2839,6 +3278,9 @@ public final class ForgeLandEngine {
                     if(parent==null)break;source=parent;
                 }
             }
+            // A resolved spell copy has ceased to exist; its delayed rule retains the original host.
+            var expiry=fullHumanChoices?copyExpiryOrigin(entry.getSpellAbility()):null;
+            if(expiry!=null && source.isCopiedSpell() && expiry.getOriginalHost()!=null && !expiry.getOriginalHost().isCopiedSpell())source=expiry.getOriginalHost();
             Map<String,Object> object=new LinkedHashMap<>();object.put("forgeId",id);object.put("arenaId",200000+entry.getId());object.put("stackInstanceId",entry.getId());object.put("sourceForgeId",source.getId());object.put("name",source.getName());object.put("zone","Stack");object.put("owner",controller);object.put("controller",controller);object.put("objectKind","ability");object.put("triggered",entry.isTrigger());
             if(!presentationKey(source).equals(source.getName()))object.put("presentationKey",presentationKey(source));
             object.put("abilityId",nativeAbility(entry.getSpellAbility(),entry.isTrigger()));
@@ -2886,9 +3328,9 @@ public final class ForgeLandEngine {
                 SpellAbility spell=chosenCard==null?null:probeAction(chosenCard,"cast",()->{var a=castAbility(chosenCard);if(a!=null)manaCost(a);return a;});
                 if(spell==null)reason="Forge rejected unavailable supported creature spell";
                 else if(fullHumanChoices){
-                    targetCancelled=false;humanPaymentCancelled=false;spell=chooseHumanCastAbility(chosenCard);boolean played=spell!=null && forge.game.player.PlaySpellAbility.playSpellAbility(local.getController(),local,spell);
+                    targetCancelled=false;humanPaymentCancelled=false;unpaidHandSpellX=null;spell=chooseHumanCastAbility(chosenCard);boolean played=spell!=null && playHumanDeclaration(spell);
                     boolean canceled=targetCancelled || humanPaymentCancelled;
-                    accepted=played || canceled;reason=played?"Forge human casting path completed":humanPaymentCancelled?"Controller canceled pending cast during mana payment":canceled?"Controller canceled pending cast before payment":"Forge human casting path canceled or rejected";
+                    accepted=played || canceled;reason=played?"Forge human casting path completed":humanPaymentCancelled?"Controller canceled pending cast or payment":canceled?"Controller canceled pending cast before payment":castRejection("Forge human casting path canceled or rejected");
                 }
                 else if(!selectHumanTargets(spell)){accepted=targetCancelled;reason=targetCancelled?"Controller canceled pending cast before payment":"Target selection ended without casting";}
                 else if(ComputerUtil.playStack(spell,local,game)){game.getPhaseHandler().setPriority(local);accepted=true;reason="Forge paid spell cost and placed supported spell on stack";}
@@ -2912,7 +3354,12 @@ public final class ForgeLandEngine {
                 for(Card c:fullHumanChoices?game.getCardsInGame():local.getCardsIn(ZoneType.Battlefield))if(c.getId()==id)selected=c;
                 SpellAbility mana=selected==null?null:fullHumanChoices?humanManaAbility(selected,request.get("abilityId").getAsInt()):manaAbility(selected);
                 if(mana==null)reason="Forge rejected unavailable mana ability";
-                else if(fullHumanChoices){accepted=forge.game.player.PlaySpellAbility.playSpellAbility(local.getController(),local,mana);reason=accepted?"Forge human mana activation completed":"Forge human mana activation canceled or rejected";}
+                else if(fullHumanChoices){
+                    humanPaymentCancelled=false;
+                    boolean played=forge.game.player.PlaySpellAbility.playSpellAbility(local.getController(),local,mana);
+                    accepted=played || humanPaymentCancelled;
+                    reason=played?"Forge human mana activation completed":humanPaymentCancelled?"Controller canceled mana activation during payment":"Forge human mana activation canceled or rejected";
+                }
                 else if(ComputerUtil.playNoStack(local,mana,game,false)){accepted=true;reason="Forge paid activation cost and resolved mana ability";}
                 else reason="Forge could not pay mana activation cost";
             }
@@ -2927,7 +3374,7 @@ public final class ForgeLandEngine {
                 else if(fullHumanChoices){
                     targetCancelled=false;humanPaymentCancelled=false;boolean played=forge.game.player.PlaySpellAbility.playSpellAbility(local.getController(),local,activation);
                     boolean canceled=targetCancelled || humanPaymentCancelled;
-                    accepted=played || canceled;reason=played?"Forge human activation completed":humanPaymentCancelled?"Controller canceled pending activation during mana payment":canceled?"Controller canceled pending activation before payment":"Forge human activation canceled or rejected";
+                    accepted=played || canceled;reason=played?"Forge human activation completed":humanPaymentCancelled?"Controller canceled pending activation during payment":canceled?"Controller canceled pending activation before payment":"Forge human activation canceled or rejected";
                 }
                 else if(!selectHumanTargets(activation)){accepted=targetCancelled;reason=targetCancelled?"Controller canceled pending activation before payment":"Target selection ended without activation";}
                 else if(ComputerUtil.playStack(activation,local,game)){game.getPhaseHandler().setPriority(local);accepted=true;reason="Forge paid activation cost and placed supported ability on stack";}
@@ -2962,6 +3409,40 @@ public final class ForgeLandEngine {
     }
     static void run(String[] args) throws Exception {
         try{runGame(args);}finally{if(requestWakeup!=null){requestWakeup.close();requestWakeup=null;}}
+    }
+    // Forge 2.0.17 snapshot 2026-12-25 gives SLD 2914 an extra keyword.
+    // Only reconcile this single pinned script with its corrected offline presentation.
+    static void reconcileEmperor(Path runtime, JsonObject manifest) throws IOException, java.security.NoSuchAlgorithmException {
+        String name="Padishah Emperor Shaddam IV";
+        JsonObject admission=manifest.getAsJsonObject("cards").getAsJsonObject(name);
+        if(admission==null || !admission.has("paperOnly") || !admission.get("paperOnly").getAsBoolean())return;
+        String script="upcoming/padishah_emperor_shaddam_iv.txt";
+        String sha="e7b08f5562d51d134ebdd704d049c8d9661ea66299040fba9361cbbf095fe6e7";
+        if(!sha.equals(admission.get("forgeScriptSha256").getAsString()) || !script.equals(admission.get("forgeScript").getAsString()))return;
+        if(!admission.get("admitted").getAsBoolean() || admission.get("grpId").getAsInt()!=2000301 ||
+                !"[2100733]".equals(admission.getAsJsonArray("abilityIds").toString()))return;
+        var db=FModel.getMagicDb().getCommonCards();
+        var paper=Objects.requireNonNull(db.getCard(name),name);
+        var before=paper.getRules();
+        if(!before.hasKeyword("Trample"))return; // Reused research worker already corrected.
+        if(!name.equals(before.getName()) || db.getAllCards(name).stream().noneMatch(p->"SLD".equals(p.getEdition()) && "2914".equals(p.getCollectorNumber())))
+            throw new IllegalArgumentException("Missing SLD 2914 source printing");
+        byte[] bytes;
+        try(var archive=new java.util.zip.ZipFile(runtime.resolve("res/cardsfolder/cardsfolder.zip").toFile());
+            var input=archive.getInputStream(Objects.requireNonNull(archive.getEntry(script),script))){
+            bytes=input.readNBytes(8192);
+        }
+        if(!sha.equals(HexFormat.of().formatHex(java.security.MessageDigest.getInstance("SHA-256").digest(bytes))))
+            throw new IllegalArgumentException("Changed SLD 2914 source script");
+        var lines=new ArrayList<>(new String(bytes,java.nio.charset.StandardCharsets.UTF_8).lines().toList());
+        if(Collections.frequency(lines,"K:Trample")!=1)throw new IllegalArgumentException("Changed SLD 2914 keyword");
+        lines.remove("K:Trample");
+        var corrected=forge.card.CardRules.fromScript(lines);
+        if(!name.equals(corrected.getName()) || corrected.hasKeyword("Trample") || !corrected.getOracleText().equals(before.getOracleText()))
+            throw new IllegalStateException("Unexpected SLD 2914 rule change");
+        db.getEditor().putCard(corrected);
+        if(db.getCard(name).getRules().hasKeyword("Trample"))
+            throw new IllegalStateException("SLD 2914 rule refresh failed");
     }
     static void runGame(String[] args) throws Exception {
         // GuiDesktop initializes AWT helpers. An uncaught owner-thread failure
@@ -3010,6 +3491,7 @@ public final class ForgeLandEngine {
             GuiBase.setInterface(new GuiDesktop(){@Override public String getAssetsDir(){return runtime.toString()+File.separator;}});
             FModel.initialize(null,null);
         }
+        reconcileEmperor(runtime,manifest);
         Set<String> sourceNames=new LinkedHashSet<>(ADMITTED_CARDS);sourceNames.addAll(BRAWL_COMMANDERS);
         for(String name:sourceNames){var paper=Objects.requireNonNull(FModel.getMagicDb().getCommonCards().getCard(name),"Source card missing: "+name);int mask=0;for(String symbol:COLOR_IDENTITIES.get(name))mask|=switch(symbol){case "W"->1;case "U"->2;case "B"->4;case "R"->8;case "G"->16;default->throw new IllegalArgumentException("Unsupported identity");};if(mask!=paper.getRules().getColorIdentity().getColor())throw new IllegalArgumentException("Source color identity differs from admission metadata: "+name);}
         forge.util.MyRandom.setRandom(randomSeed!=null?new CoinRandom(randomSeed):new CoinSecureRandom());
